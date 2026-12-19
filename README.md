@@ -40,6 +40,8 @@ Stations with service slowly attract development on their own, even without a zo
 
 ![Zones at Broadmoor and Colma stations, with cranes on the lots still being built](images/broadmoor-colma.png)
 
+![The Ultimate TOD panel over San Francisco, with the Symphony zone under construction and SFO's height limits shown in green](images/panel-sf.png)
+
 ## Install
 
 In Railyard, search for Ultimate TOD and install it.
