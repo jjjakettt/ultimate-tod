@@ -2,7 +2,7 @@
 // Builds both versions of the mod from src/:
 //   dist/dev/ultimate-tod/      Dev build: testing tools (Skip 2 Weeks, Finish Now, Run Cycle Now, Wipe All)
 //   dist/release/ultimate-tod/  Release build: what players get; every @dev-start ... @dev-end block removed
-//   dist/ultimate-tod-<version>.zip  the Release build, zipped for a GitHub release
+//   dist/ultimate-tod-<version>.zip  the Release build's files (manifest.json at the top), for a GitHub release
 // Usage: node scripts/build.js
 "use strict";
 const fs = require("fs");
@@ -47,7 +47,8 @@ write(path.join(dist, "release", manifest.id), release, manifest);
 
 const zip = path.join(dist, manifest.id + "-" + manifest.version + ".zip");
 fs.rmSync(zip, { force: true });
-execFileSync("zip", ["-qrX", zip, manifest.id], { cwd: path.join(dist, "release") });
+// Railyard needs manifest.json at the top of the zip, not inside a folder.
+execFileSync("zip", ["-qrX", zip, "."], { cwd: path.join(dist, "release", manifest.id) });
 const sha = require("crypto").createHash("sha256").update(fs.readFileSync(zip)).digest("hex");
 fs.writeFileSync(zip + ".sha256", sha + "  " + path.basename(zip) + "\n");
 

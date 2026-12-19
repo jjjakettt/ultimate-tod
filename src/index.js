@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.0";
+  const MOD_VERSION = "1.0.1";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag

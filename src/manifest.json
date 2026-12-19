@@ -2,7 +2,7 @@
   "id": "ultimate-tod",
   "name": "Ultimate TOD",
   "description": "Draw transit-oriented development zones around your stations. Rezone or fund them, watch streets and towers rise, and let growth follow your network.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": { "name": "jjjakettt" },
   "main": "index.js",
   "dependencies": { "subway-builder": ">=1.8.0" }
