@@ -42,6 +42,8 @@ Stations with service slowly attract development on their own, even without a zo
 
 ![The Ultimate TOD panel over San Francisco, with the Symphony zone under construction and SFO's height limits shown in green](images/panel-sf.png)
 
+![Airport height limits around SFO and Oakland airports, with approach funnels off each runway](images/airport-limits.png)
+
 ## Install
 
 In Railyard, search for Ultimate TOD and install it.
