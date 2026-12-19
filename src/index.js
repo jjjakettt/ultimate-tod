@@ -1,0 +1,5002 @@
+/*
+ * Ultimate TOD: transit-oriented development for Subway Builder
+ * https://github.com/jjjakettt/ultimate-tod · MIT License · by jjjakettt
+ *
+ * 1. TOD zones: outline an area near a station and redevelop it.
+ *    - Rezone (US style): a small fee; after permits, private developers build at a pace set by
+ *      ridership, city growth and how many lines meet there. No direct income: you earn from the
+ *      extra riders.
+ *    - Fund it (Hong Kong style): pay demolition and construction up front, built in about two
+ *      months, and the rent pays you back. A rezoned zone can be funded later to speed it up.
+ *    Densities from Low-Rise to District, distance tiers (400 / 800 / 1,200 m), height limits,
+ *    airport height limits (the standard surfaces around each runway, shown on the map), and
+ *    nearby zones can merge into a District.
+ *    New streets and 3D buildings are laid out on the map and rise as the zone is built.
+ * 2. Leasing: each zone fills its empty space on its own, faster at busy hubs. Part of that is
+ *    people and jobs moving in from areas without transit (no place loses more than 20%), the rest
+ *    is new arrivals on top of the city's normal growth. Rezoned developers slow down while too
+ *    much of what they built sits empty.
+ * 3. City growth: the city grows at the chosen rate, mostly near stations (up to a ceiling), so
+ *    areas without transit grow slowly once the network spreads.
+ * 4. Organic growth (optional): stations with service slowly attract development on their own.
+ *
+ * Saves: the game rebuilds demand from base city data when a save loads, so everything this mod
+ * adds is recorded per playthrough (api.storage, keyed by game session id) and replayed after the
+ * save loads; anything recorded after the save's time is discarded. Saves still open with the mod
+ * turned off (without the TOD changes).
+ */
+(function () {
+  "use strict";
+
+  const api = window.SubwayBuilderAPI;
+  const TAG = "[TOD]";
+  if (!api) {
+    console.error(TAG + " SubwayBuilderAPI not found");
+    return;
+  }
+
+  const MOD_VERSION = "1.0.0";
+  // The build script sets this to false for the Release build and removes every
+  // dev-only block (see scripts/build.js), so the testing tools never ship to players.
+  const DEV = true; // @build-flag
+  const React = api.utils.React;
+  const h = React.createElement;
+  const UI = (api.utils && api.utils.components) || {};
+  const store = api.storage.scoped(); // must be called before any await
+  const nativePersistence = typeof api.demand.setPersistence === "function";
+  const demandApi = nativePersistence ? api.demand.setPersistence(true) : api.demand;
+
+  // ---------------------------------------------------------------- tuning
+  const TUNING = {
+    // organic station growth
+    BASE_POTENTIAL: 4000,
+    HUB_BONUS_PER_ROUTE: 0.35,
+    HUB_BONUS_MAX: 2.5,
+    WEEKLY_RATE: 0.06,
+    MAX_CYCLE_RATE: 0.6,
+    NON_TOD_ORGANIC: 0.4, // stations without a TOD zone grow at this fraction of the organic pace
+    PLANNING_DAYS: 7,
+    RAMP_DAYS: 28,
+    MERGE_RADIUS_M: 250,
+    SITE_OFFSET_M: 90,
+    // shared
+    LOCAL_RADIUS_M: 800,
+    MIN_TRIP_M: 1200,
+    GRAVITY_SCALE_M: 5000,
+    TRANSIT_BONUS: 3,
+    POP_CHUNK: 100,
+    MAX_POPS_PER_CYCLE: 800,
+    // zones
+    ZONE_MIN_CAPACITY: 300,
+    US_PERMIT_DAYS: 45, // rezoning -> first developer breaks ground
+    US_WEEKLY_RATE: 0.035, // share of the unbuilt capacity developers build per week (market factor 1)
+    HK_DEMOLITION_DAYS: 7,
+    HK_CONSTRUCTION_DAYS: 35,
+    // share of a zone's empty space that leases each week at an ordinary station (~20% a month);
+    // busy hubs lease up to twice as fast, quiet single-line stops less than half as fast
+    LEASE_WEEKLY: 0.05,
+    RELOCATE_MAX_SHARE: 0.2, // no demand point loses more than this share of its people or jobs to TOD
+    NEAR_GROWTH_DEFAULT: 7, // people near stations are this many times likelier to get new growth
+    NEAR_CAP_DEFAULT: 3, // ...but areas near stations grow at most this many times the city rate
+    // Rezoned developers slow down while their buildings sit empty: full speed up to 8% empty,
+    // easing to a crawl (10%) by 28% empty. It never stops outright.
+    BRAKE_FREE: 0.08,
+    BRAKE_SPAN: 0.2,
+    BRAKE_MIN: 0.1,
+    REZONE_FEE_PER_M2: 25,
+    HK_COST_PER_PERSON: 90000,
+    HK_DEMOLITION_PER_M2: 150,
+    US_INCOME_PER_PERSON_YEAR: 0, // rezoning earns nothing directly: only the extra riders' fares
+    HK_INCOME_PER_PERSON_YEAR: 18000, // rents and land sales
+    MAX_RELOCATE_POP_SIZE: 400,
+  };
+  const ZONE_TYPES = {
+    housing: { label: "Housing", res: 0.85, heightMul: 0.9 },
+    mixed: { label: "Mixed", res: 0.55, heightMul: 1 },
+    offices: { label: "Offices", res: 0.2, heightMul: 1.25 },
+  };
+  // How much a zone can add: a share of the whole city's population per km² of "effective" area
+  // (land near stations counts fully, land further out counts less), scaled by the city growth rate
+  // (x1 at 1%/yr, x0.5 with no growth, up to x2 at 3%/yr) and by the hub score.
+  const DENSITIES = {
+    low: { label: "Low-Rise", blurb: "Townhomes and 3–4 storey apartments", sharePerKm2: 0.0008, height: [9, 16], size: [6, 10], maxKm2: 1.5, capShare: 0.01 },
+    mid: { label: "Mid-Rise", blurb: "5–8 storey apartments over shops", sharePerKm2: 0.002, height: [18, 32], size: [9, 15], maxKm2: 1.5, capShare: 0.01 },
+    high: { label: "High-Rise", blurb: "Towers, Vancouver / Hong Kong style", sharePerKm2: 0.005, height: [100, 300], size: [11, 18], maxKm2: 1.5, capShare: 0.01 },
+    district: { label: "District", blurb: "A new business district of office towers around a major hub", sharePerKm2: 0.009, height: [150, 400], size: [14, 24], maxKm2: 3, capShare: 0.02 },
+  };
+  // Distance tiers from the nearest station (how real station-area plans step down).
+  const TIERS = [
+    { max: 400, weight: 1, rezoneCap: null, taper: 1, label: "within 400 m" },
+    { max: 800, weight: 0.6, rezoneCap: "mid", taper: 0.75, label: "400–800 m" },
+    { max: 1200, weight: 0.25, rezoneCap: "low", taper: 0.5, label: "800–1,200 m" },
+  ];
+  const tierOf = (d) => (d <= 400 ? 0 : d <= 800 ? 1 : d <= 1200 ? 2 : -1);
+  // Hub score: more lines in reach = more demand to build, and more allowed.
+  const HUB = { 1: { pace: 1, cap: 1 }, 2: { pace: 1.4, cap: 1.25 }, 3: { pace: 1.8, cap: 1.5 } };
+  const hubOf = (lines) => HUB[clamp(lines || 1, 1, 3)];
+  const isDistrict = (z) => z && z.density === "district";
+  // Game Pace multiplies growth, construction, developer pace and move-ins together (x1, x2, x4).
+  const GAME_PACES = [
+    { value: 1, label: "Realistic" },
+    { value: 2, label: "Fast ×2" },
+    { value: 4, label: "Very Fast ×4" },
+  ];
+  const gamePace = () => clamp(Number(state.settings.gamePace) || 1, 0.25, 8);
+  const paceDays = (days, pace) => Math.max(1, Math.round(days / (pace || gamePace())));
+  const demoDays = (z, pace) => paceDays(isDistrict(z) ? 14 : TUNING.HK_DEMOLITION_DAYS, pace);
+  const conDays = (z, pace) => paceDays(isDistrict(z) ? 105 : TUNING.HK_CONSTRUCTION_DAYS, pace);
+  const permitDays = (z, pace) => paceDays(isDistrict(z) ? 90 : TUNING.US_PERMIT_DAYS, pace);
+  // Which densities each model can pick. Rezoning follows the market: towers need 2+ lines.
+  function densityAllowed(density, model, lines, heightCap) {
+    // without runway data, the old flat airport cap still rules out towers
+    if (heightCap && (density === "high" || density === "district")) return false;
+    if (density === "district") return lines >= 3;
+    if (density === "high" && model === "rezone") return lines >= 2;
+    return true;
+  }
+  function costPerPerson(density, lines) {
+    let c = TUNING.HK_COST_PER_PERSON * (density === "district" ? 1.5 : 1);
+    if (lines <= 1 && density === "high") c *= 1.3; // forcing towers where demand is weak
+    else if (lines >= 3) c *= 0.85;
+    return c;
+  }
+  const growthFactor = (pct) => clamp(0.5 + 0.5 * pct, 0.5, 2);
+  function zoneShare(density, effAreaM2, lines) {
+    const dd = DENSITIES[density] || DENSITIES.mid;
+    const share = dd.sharePerKm2 * clamp(effAreaM2 / 1e6, 0.05, dd.maxKm2) * growthFactor(state.settings.cityGrowth) * hubOf(lines).cap;
+    return Math.min(share, dd.capShare);
+  }
+  function zoneCapacity(density, effAreaM2, lines, cityPeople) {
+    return Math.max(TUNING.ZONE_MIN_CAPACITY, Math.round((cityPeople * zoneShare(density, effAreaM2, lines)) / 100) * 100);
+  }
+  function zoneStationsAll() {
+    const ops = operatingStations();
+    return ops.length ? ops : allStations().filter((s) => s.buildType !== "blueprint");
+  }
+  // Airports: nothing gets built on them, and buildings nearby are height-limited (like FAA obstruction rules).
+  const AIRPORT_LIMIT_M = 2000; // distance from an airport within which buildings are capped
+  const AIRPORT_MAX_HEIGHT = 45;
+  function airportRings(bbox) {
+    const map = getMap();
+    if (!map || typeof map.querySourceFeatures !== "function") return [];
+    const feats = safe(() => map.querySourceFeatures("general-tiles", { sourceLayer: "airports" }), []) || [];
+    const pad = 0.03; // ~3 km
+    const rings = [];
+    const seen = new Set();
+    for (const f of feats) {
+      const g = f.geometry;
+      if (!g) continue;
+      const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+      for (const poly of polys) {
+        const ring = poly[0];
+        if (!ring || ring.length < 4) continue;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const q of ring) {
+          x0 = Math.min(x0, q[0]);
+          x1 = Math.max(x1, q[0]);
+          y0 = Math.min(y0, q[1]);
+          y1 = Math.max(y1, q[1]);
+        }
+        if (x1 < bbox[0] - pad || x0 > bbox[2] + pad || y1 < bbox[1] - pad || y0 > bbox[3] + pad) continue;
+        const key = x0.toFixed(4) + "," + y0.toFixed(4) + "," + ring.length; // tiles repeat features
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rings.push(ring.map((q) => [+q[0].toFixed(6), +q[1].toFixed(6)]));
+      }
+    }
+    return rings;
+  }
+  const inAnyRing = (q, rings) => rings.some((r) => pointInPolygon(q, r));
+  function distToRings(q, rings) {
+    if (inAnyRing(q, rings)) return 0;
+    const kx = 111320 * Math.cos(q[1] * RAD);
+    let best = Infinity;
+    for (const r of rings) for (let i = 1; i < r.length; i++) best = Math.min(best, segDistance(q, r[i - 1], r[i], kx, 111320).d);
+    return best;
+  }
+
+  // Airport height limits: the standard obstacle limitation surfaces (ICAO Annex 14) around every
+  // runway in the city's runway file. Near the runway buildings stay under 45 m (the inner
+  // horizontal surface, 4 km out), then a cone rises 1:20 to 145 m; approach funnels off each runway
+  // end start at the ground and climb 2% then 2.5% to 150 m, 15 km out. Short runways get smaller ones.
+  // Without the file, the old rule applies: 45 m within 2 km of airport land.
+  const OLS = {
+    big: { ext: 60, strip: 150, ihsR: 4000, conH: 100, apIn: 150, apDiv: 0.15, ap: [[3000, 0.02], [3600, 0.025]], apMax: 150, apLen: 15000 },
+    small: { ext: 60, strip: 75, ihsR: 2500, conH: 55, apIn: 40, apDiv: 0.1, ap: [[2500, 0.04]], apMax: 100, apLen: 2500 },
+  };
+  const IHS_H = 45, CONE_SLOPE = 0.05, TRANS_SLOPE = 1 / 7;
+  const MIN_BUILD_H = 8; // below this a lot can't be built
+  const runways = { city: null, list: null, loading: null, ver: 0 };
+  function parseRunways(fc) {
+    const list = [];
+    for (const f of fc.features || []) {
+      const g = f.geometry, pr = f.properties || {};
+      if (!g || !(pr.aeroway === "runway" || /"aeroway"=>"runway"/.test(pr.other_tags || ""))) continue;
+      const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+      for (const poly of polys) {
+        const ring = poly && poly[0];
+        if (!ring || ring.length < 4) continue;
+        const lat = ring[0][1], kx = 111320 * Math.cos(lat * RAD);
+        const pts = ring.map((q) => [(q[0] - ring[0][0]) * kx, (q[1] - ring[0][1]) * 111320]);
+        let best = null; // smallest box around the outline: its long side is the runway
+        for (let i = 1; i < pts.length; i++) {
+          const dx = pts[i][0] - pts[i - 1][0], dy = pts[i][1] - pts[i - 1][1], l = Math.hypot(dx, dy);
+          if (l < 1) continue;
+          const ux = dx / l, uy = dy / l;
+          let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+          for (const q of pts) {
+            const a = q[0] * ux + q[1] * uy, b = -q[0] * uy + q[1] * ux;
+            a0 = Math.min(a0, a); a1 = Math.max(a1, a); b0 = Math.min(b0, b); b1 = Math.max(b1, b);
+          }
+          const A = (a1 - a0) * (b1 - b0);
+          if (!best || A < best.A) best = a1 - a0 >= b1 - b0 ? { A, L: a1 - a0, ux, uy, cx: (a0 + a1) / 2 * ux - (b0 + b1) / 2 * uy, cy: (a0 + a1) / 2 * uy + (b0 + b1) / 2 * ux } : { A, L: b1 - b0, ux: -uy, uy: ux, cx: (a0 + a1) / 2 * ux - (b0 + b1) / 2 * uy, cy: (a0 + a1) / 2 * uy + (b0 + b1) / 2 * ux };
+        }
+        if (!best || best.L < 600) continue; // helipads and strips too short to matter
+        const P = best.L >= 1200 ? OLS.big : OLS.small;
+        const cx = ring[0][0] + best.cx / kx, cy = ring[0][1] + best.cy / 111320;
+        const reach = best.L / 2 + P.ext + Math.max(P.apLen, P.ihsR + P.conH / CONE_SLOPE);
+        const rx = reach / kx, ry = reach / 111320;
+        list.push({ cx, cy, kx, ux: best.ux, uy: best.uy, half: best.L / 2, P, box: [cx - rx, cy - ry, cx + rx, cy + ry] });
+      }
+    }
+    return list;
+  }
+  function runwayLimit(r, q) {
+    const x = (q[0] - r.cx) * r.kx, y = (q[1] - r.cy) * 111320;
+    const s = Math.abs(x * r.ux + y * r.uy), t = Math.abs(-x * r.uy + y * r.ux);
+    const P = r.P, end = r.half + P.ext;
+    const d = s <= end ? t : Math.hypot(s - end, t); // from the runway strip's centre line
+    let h = d <= P.ihsR ? IHS_H : d <= P.ihsR + P.conH / CONE_SLOPE ? IHS_H + (d - P.ihsR) * CONE_SLOPE : Infinity;
+    if (s <= end) h = Math.min(h, t <= P.strip ? 0 : (t - P.strip) * TRANS_SLOPE); // the strip, then the sides
+    else {
+      const u = s - end;
+      if (u <= P.apLen && t <= P.apIn + u * P.apDiv) {
+        let a = 0, left = u;
+        for (const [len, sl] of P.ap) {
+          const k = Math.min(left, len);
+          a += k * sl;
+          left -= k;
+          if (left <= 0) break;
+        }
+        h = Math.min(h, P.apMax, a + (left > 0 ? Infinity : 0)); // past the sloped parts: flat at apMax
+      }
+    }
+    return h;
+  }
+  // tallest building allowed at q (Infinity: no limit); rw = runways to check
+  function airAt(q, rw) {
+    let h = Infinity;
+    for (const r of rw || runways.list || []) if (q[0] >= r.box[0] && q[0] <= r.box[2] && q[1] >= r.box[1] && q[1] <= r.box[3]) h = Math.min(h, runwayLimit(r, q));
+    return h;
+  }
+  // a zone's limit at q: the runway surfaces, or the old flat cap when there's no runway file
+  const zoneAirAt = (z, q) => (runways.list ? airAt(q) : z.heightCap || Infinity);
+  function loadRunways() {
+    const code = cityCode();
+    if (!code) return Promise.resolve(false);
+    if (runways.city === code && (runways.list || runways.loading)) return runways.loading || Promise.resolve(true);
+    runways.city = code;
+    runways.list = null;
+    runways.loading = (async () => {
+      for (const url of await dataUrls(code, "runways_taxiways")) {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) continue;
+          const text = await readMaybeGzip(res);
+          if (!/^\s*\{/.test(text)) continue;
+          const list = parseRunways(JSON.parse(text));
+          if (runways.city !== code) return false;
+          runways.list = list;
+          runways.ver++;
+          console.log(TAG + " read " + list.length + " runways for " + code);
+          return true;
+        } catch (e) {
+          /* try the next place */
+        }
+      }
+      console.warn(TAG + " could not read the runways for " + code + "; using the flat airport height rule");
+      return false;
+    })().finally(() => (runways.loading = null));
+    return runways.loading;
+  }
+  // How a height limit shrinks a zone: high-rise and District follow heightFactor; lower densities
+  // only lose room where the limit is below their own buildings; lots under 8 m can't be built.
+  function limitFactor(density, lim) {
+    if (!lim || lim === Infinity) return 1;
+    if (lim < MIN_BUILD_H) return 0;
+    if (density === "high" || density === "district") return heightFactor(density, lim);
+    return clamp(lim / DENSITIES[density].height[1], 0.3, 1);
+  }
+  // Capacity factor for a zone or proposal: its own height limit and the airport surfaces over its land.
+  function airFactor(p, density, maxH) {
+    const own = limitFactor(density, maxH);
+    if (!p || !p.airHist || !p.airHist.length || !p.airW) return own;
+    let capW = 0, sum = 0;
+    for (const [cap, w] of p.airHist) {
+      capW += w;
+      sum += w * limitFactor(density, Math.min(maxH || Infinity, cap));
+    }
+    return (sum + Math.max(0, p.airW - capW) * own) / p.airW;
+  }
+
+  // Samples the outline: how much land sits in each distance tier, which stations it reaches, how many lines.
+  function analyzeArea(poly) {
+    const area = polygonAreaM2(poly);
+    const c0 = centroid(poly);
+    let reach = 0;
+    for (const v of poly) reach = Math.max(reach, distM(c0, v));
+    const near = zoneStationsAll().filter((st) => distM(c0, st.coords) <= reach + 1250);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const q of poly) {
+      minX = Math.min(minX, q[0]);
+      maxX = Math.max(maxX, q[0]);
+      minY = Math.min(minY, q[1]);
+      maxY = Math.max(maxY, q[1]);
+    }
+    const step = Math.max(35, Math.sqrt(area / 1500));
+    const airports = airportRings([minX, minY, maxX, maxY]);
+    let airportArea = 0;
+    const dLat = step / 111320;
+    const dLng = step / (111320 * Math.cos(c0[1] * RAD));
+    const tierArea = [0, 0, 0, 0];
+    const airH = new Map();
+    let airW = 0, airMin = Infinity, airMax = 0;
+    const rw = runways.list ? runways.list.filter((r) => r.box[0] <= maxX && r.box[2] >= minX && r.box[1] <= maxY && r.box[3] >= minY) : [];
+    const covering = new Map();
+    const touching = new Map();
+    let samples = 0;
+    for (let y = minY + dLat / 2; y < maxY; y += dLat)
+      for (let x = minX + dLng / 2; x < maxX; x += dLng) {
+        const q = [x, y];
+        if (!pointInPolygon(q, poly)) continue;
+        samples++;
+        if (airports.length && inAnyRing(q, airports)) {
+          airportArea++;
+          tierArea[3] += 1; // airport land adds nothing
+          continue;
+        }
+        let dmin = Infinity;
+        for (const st of near) {
+          const d = distM(q, st.coords);
+          if (d < dmin) dmin = d;
+          if (d <= 800) covering.set(st.id, st);
+          if (d <= 1200) touching.set(st.id, st);
+        }
+        const tr = tierOf(dmin);
+        tierArea[tr < 0 ? 3 : tr] += 1;
+        if (tr >= 0) {
+          const w = TIERS[tr].weight;
+          airW += w;
+          const a = rw.length ? airAt(q, rw) : Infinity;
+          if (a < Infinity) {
+            const k = Math.max(0, Math.floor(a / 5) * 5);
+            airH.set(k, (airH.get(k) || 0) + w);
+            airMin = Math.min(airMin, a);
+            airMax = Math.max(airMax, a);
+          }
+        }
+      }
+    if (!samples) {
+      tierArea[3] = 1;
+      samples = 1;
+    }
+    for (let i = 0; i < 4; i++) tierArea[i] = (tierArea[i] / samples) * area;
+    airportArea = (airportArea / samples) * area;
+    // height limit if any part of the zone is near an airport
+    let airportDist = Infinity;
+    if (airports.length) for (const q of poly.concat([c0])) airportDist = Math.min(airportDist, distToRings(q, airports));
+    const heightCap = !runways.list && airportDist <= AIRPORT_LIMIT_M ? AIRPORT_MAX_HEIGHT : null;
+    const effArea = tierArea[0] * TIERS[0].weight + tierArea[1] * TIERS[1].weight + tierArea[2] * TIERS[2].weight;
+    const stations = Array.from(covering.values()).sort((a, b) => distM(c0, a.coords) - distM(c0, b.coords));
+    const routes = new Set();
+    stations.forEach((st) => (st.routeIds || []).forEach((r) => routes.add(r)));
+    return {
+      area,
+      airportArea,
+      airportDist,
+      heightCap,
+      airports: heightCap || airportArea > 0 ? airports : [],
+      airHist: [...airH.entries()].sort((a, b) => a[0] - b[0]),
+      airW,
+      airMin: airMin < Infinity ? Math.round(airMin) : null,
+      airMax: airMin < Infinity ? Math.round(airMax) : null,
+      effArea,
+      tierArea,
+      stations,
+      lines: routes.size,
+      stationIds: stations.map((st) => st.id),
+      stationPts: Array.from(touching.values()).map((st) => [st.coords[0], st.coords[1]]),
+    };
+  }
+  function cityPeopleOf(demand) {
+    let n = 0;
+    if (demand) for (const p of demand.points.values()) if (!isModPoint(p.id)) n += p.residents || 0;
+    return n;
+  }
+  // The city without the people TOD itself brought in: zones are sized from this so they never
+  // snowball off each other.
+  function baseCityPeople(demand) {
+    return Math.max(0, cityPeopleOf(demand) - ((state.ledger && state.ledger.todAdded) || 0));
+  }
+  const PACE = { slow: 0.5, normal: 1, fast: 2.5 };
+  const CYCLE_CHOICES = [1, 3, 7, 14];
+  const DEFAULT_SETTINGS = {
+    enabled: true,
+    organic: true,
+    intensity: 1,
+    pace: "normal",
+    cycleDays: 1, // daily: growth trickles in like a real city
+    showOverlay: true,
+    showAirport: false, // colour the airport height limits on the map (the limits always apply)
+    buildingStyle: "blend",
+    notify: true,
+    cityGrowth: 1, // % per game year
+    relocate: 30, // % of zone move-ins that come from existing residents/jobs elsewhere
+    nearGrowth: 7, // growth near stations vs away from them (per person)
+    nearCap: 3, // fastest growth near stations, as a multiple of the city's rate (organic growth included)
+    gamePace: 1,
+  };
+
+  const POINT_PREFIX = "tod-"; // organic sites
+  const ZONE_POINT_PREFIX = "todz-"; // extra points for zones with few existing points
+  const MARKER_PREFIX = "todm-"; // marks a demand set that already contains this mod's changes
+  const LEDGER_PREFIX = "ledger:";
+  const LEDGER_INDEX_KEY = "ledgerIndex";
+  const MAX_LEDGERS = 10; // playthroughs kept (each can be a few MB); the oldest is dropped
+  const PANEL_ID = "tod-panel";
+  const DAY = 86400;
+  const SRC = { sites: "tod-sites", zones: "tod-zones", buildings: "tod-buildings", draw: "tod-draw", streets: "tod-streets" };
+  const LYR = {
+    sites: "tod-sites-circles",
+    zoneClear: "tod-zone-cleared",
+    buildings: "tod-buildings-3d",
+    streets: "tod-streets-line",
+    zoneLine: "tod-zone-outline",
+    protectFill: "tod-protected-fill",
+    drawFill: "tod-draw-fill",
+    drawLine: "tod-draw-line",
+    drawPts: "tod-draw-points",
+  };
+
+  let heightMod = 1; // the game's building height scale for the current camera tilt
+
+  // ---------------------------------------------------------------- state
+  const state = {
+    settings: Object.assign({}, DEFAULT_SETTINGS),
+    sessionId: null,
+    ledger: null,
+    ready: false,
+    blocked: false,
+    lastCycle: null,
+    draw: { phase: "idle", station: null, verts: [], hover: null, proposal: null },
+  };
+  let loadGen = 0;
+  let mapRef = null;
+  let panelRegistered = false;
+
+  const listeners = new Set();
+  let stateVersion = 0;
+  function emit() {
+    stateVersion++;
+    listeners.forEach((fn) => {
+      try {
+        fn();
+      } catch (e) {
+        /* ignore */
+      }
+    });
+  }
+  function subscribe(fn) {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+  function useTodState() {
+    React.useSyncExternalStore(subscribe, () => stateVersion);
+    return state;
+  }
+
+  // ---------------------------------------------------------------- helpers
+  const EARTH_R = 6371000;
+  const RAD = Math.PI / 180;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  function distM(a, b) {
+    const cosLat = Math.cos(((a[1] + b[1]) / 2) * RAD);
+    const dx = (b[0] - a[0]) * RAD * cosLat * EARTH_R;
+    const dy = (b[1] - a[1]) * RAD * EARTH_R;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  function bearingRad(a, b) {
+    const cosLat = Math.cos(((a[1] + b[1]) / 2) * RAD);
+    return Math.atan2((b[0] - a[0]) * cosLat, b[1] - a[1]);
+  }
+  function offsetLoc(loc, meters, brg) {
+    const dLat = ((meters * Math.cos(brg)) / EARTH_R) / RAD;
+    const dLng = ((meters * Math.sin(brg)) / (EARTH_R * Math.cos(loc[1] * RAD))) / RAD;
+    return [loc[0] + dLng, loc[1] + dLat];
+  }
+  function hashStr(str) {
+    let x = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      x ^= str.charCodeAt(i);
+      x = Math.imul(x, 16777619);
+    }
+    return x >>> 0;
+  }
+  function seededRandom(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function fmt(n) {
+    n = Math.round(n);
+    if (Math.abs(n) >= 10000) return Math.round(n / 1000) + "k";
+    if (Math.abs(n) >= 1000) return (n / 1000).toFixed(1) + "k";
+    return String(n);
+  }
+  function money(n) {
+    const a = Math.abs(n);
+    const s = n < 0 ? "-$" : "$";
+    if (a >= 1e9) return s + (a / 1e9).toFixed(2) + "B";
+    if (a >= 1e6) return s + (a / 1e6).toFixed(1) + "M";
+    if (a >= 1e3) return s + Math.round(a / 1e3) + "k";
+    return s + Math.round(a);
+  }
+  // Everything the game calls into goes through guard(): an error in the mod is logged (at most
+  // once a minute per place) and never reaches the game.
+  const lastReport = {};
+  function report(where, e) {
+    const now = Date.now();
+    if (lastReport[where] && now - lastReport[where] < 60000) return;
+    lastReport[where] = now;
+    console.error(TAG + " error in " + where + " (the game is unaffected)", e);
+  }
+  function guard(where, fn) {
+    return function () {
+      try {
+        const r = fn.apply(this, arguments);
+        if (r && typeof r.then === "function") r.then(null, (e) => report(where, e));
+        return r;
+      } catch (e) {
+        report(where, e);
+      }
+    };
+  }
+  function safe(fn, fallback) {
+    try {
+      const v = fn();
+      return v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  const nowT = () => safe(() => api.gameState.getElapsedSeconds(), 0);
+  const pointId = (siteId) => POINT_PREFIX + siteId;
+  const siteIdOf = (pid) => (typeof pid === "string" && pid.startsWith(POINT_PREFIX) ? pid.slice(POINT_PREFIX.length) : null);
+  const isModPoint = (pid) => typeof pid === "string" && (pid.startsWith(POINT_PREFIX) || pid.startsWith(ZONE_POINT_PREFIX) || pid.startsWith(MARKER_PREFIX));
+  const isBlocked = (res) => !!(res && !res.success && /blocked/i.test(res.error || ""));
+  const notify = (msg, type) => safe(() => api.ui.showNotification(msg, type || "info", "Transit-oriented development"));
+
+  // geometry (lng/lat rings, open)
+  function pointInPolygon(pt, poly) {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+      if (yi > pt[1] !== yj > pt[1] && pt[0] < ((xj - xi) * (pt[1] - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+  function polygonAreaM2(poly) {
+    const lat0 = poly[0][1];
+    const kx = RAD * Math.cos(lat0 * RAD) * EARTH_R;
+    const ky = RAD * EARTH_R;
+    let a = 0;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) a += poly[j][0] * kx * (poly[i][1] * ky) - poly[i][0] * kx * (poly[j][1] * ky);
+    return Math.abs(a / 2);
+  }
+  function centroid(poly) {
+    let x = 0, y = 0;
+    for (const p of poly) {
+      x += p[0];
+      y += p[1];
+    }
+    return [x / poly.length, y / poly.length];
+  }
+  const closeRing = (poly) => poly.concat([poly[0]]);
+  function circleRing(center, r, n) {
+    const out = [];
+    for (let i = 0; i <= n; i++) out.push(offsetLoc(center, r, (i / n) * 2 * Math.PI));
+    return out;
+  }
+
+  function makeGrid(cellM, lat0) {
+    const cellLat = cellM / 111320;
+    const cellLng = cellM / (111320 * Math.max(0.1, Math.cos(lat0 * RAD)));
+    const cells = new Map();
+    const key = (ix, iy) => ix * 1000003 + iy;
+    return {
+      add(loc, item) {
+        const k = key(Math.floor(loc[0] / cellLng), Math.floor(loc[1] / cellLat));
+        let a = cells.get(k);
+        if (!a) cells.set(k, (a = []));
+        a.push(item);
+      },
+      forNear(loc, fn) {
+        const ix = Math.floor(loc[0] / cellLng);
+        const iy = Math.floor(loc[1] / cellLat);
+        for (let dx = -1; dx <= 1; dx++)
+          for (let dy = -1; dy <= 1; dy++) {
+            const a = cells.get(key(ix + dx, iy + dy));
+            if (a) for (let i = 0; i < a.length; i++) fn(a[i]);
+          }
+      },
+    };
+  }
+
+  function makePicker(cum, total, items) {
+    return () => {
+      const r = Math.random() * total;
+      let lo = 0;
+      let hi = cum.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] <= r) lo = mid + 1;
+        else hi = mid;
+      }
+      return items[lo];
+    };
+  }
+
+  // Weighted pickers for the far end of a commute from/to `loc` (gravity model, transit bonus).
+  function buildSamplers(ctx, loc, exclude) {
+    const pts = ctx.pts;
+    const cumJ = new Float64Array(pts.length);
+    const cumR = new Float64Array(pts.length);
+    let tJ = 0;
+    let tR = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (!(exclude && exclude.has(p.id)) && !isModPoint(p.id)) {
+        const d = distM(loc, p.location);
+        if (d >= TUNING.MIN_TRIP_M) {
+          const g = (ctx.served[i] ? TUNING.TRANSIT_BONUS : 1) / (1 + Math.pow(d / TUNING.GRAVITY_SCALE_M, 2));
+          tJ += (p.jobs || 0) * g;
+          tR += (p.residents || 0) * g;
+        }
+      }
+      cumJ[i] = tJ;
+      cumR[i] = tR;
+    }
+    return { pickJob: tJ > 0 ? makePicker(cumJ, tJ, pts) : null, pickHome: tR > 0 ? makePicker(cumR, tR, pts) : null };
+  }
+
+  // ---------------------------------------------------------------- game reads
+  function allStations() {
+    return (safe(() => api.gameState.getStations(), []) || []).filter((s) => s && Array.isArray(s.coords));
+  }
+  function operatingStations() {
+    const stations = allStations();
+    const trains = safe(() => api.gameState.getTrains(), null);
+    const served = trains ? new Set(trains.map((t) => t.routeId)) : null;
+    return stations.filter((s) => {
+      if (s.buildType === "blueprint") return false;
+      const routes = s.routeIds || [];
+      if (routes.length === 0) return false;
+      return served ? routes.some((r) => served.has(r)) : true;
+    });
+  }
+  function stationRidership(id) {
+    const r = safe(() => api.gameState.getStationRidership(id), null);
+    return r && typeof r.total === "number" ? r.total : 0;
+  }
+  const ridershipFactor = (rider) => clamp(0.5 + Math.log10(1 + rider / 200) / 2, 0.5, 1.5);
+  function hubFactor(routeCount) {
+    return Math.min(TUNING.HUB_BONUS_MAX, 1 + TUNING.HUB_BONUS_PER_ROUTE * Math.max(0, (routeCount || 1) - 1));
+  }
+  function sitePotential(site) {
+    return TUNING.BASE_POTENTIAL * state.settings.intensity * hubFactor(site.routes);
+  }
+  function siteStatus(site, t) {
+    if (!site.live) return "idle";
+    if ((t - site.openedT) / DAY < TUNING.PLANNING_DAYS) return "planning";
+    if (sitePotential(site) - (site.residents + site.jobs) < TUNING.POP_CHUNK) return "built";
+    return "building";
+  }
+  const STATUS_CODE = { planning: 0, building: 1, built: 2, idle: 3 };
+
+  // ---------------------------------------------------------------- zones: model
+  function hkBuilt(z, t) {
+    const from = z.buildFrom || 0;
+    const age = (t - z.buildStartT) / DAY - demoDays(z);
+    return from + (z.capacity - from) * clamp(age / conDays(z), 0, 1);
+  }
+  function zoneBuiltNow(z, t) {
+    return z.model === "build" ? hkBuilt(z, t) : z.built || 0;
+  }
+  function zoneStage(z, t) {
+    const built = zoneBuiltNow(z, t);
+    if (z.model === "build") {
+      const age = (t - z.buildStartT) / DAY;
+      if (age < demoDays(z)) return { key: "demolition", text: "Demolition, " + Math.ceil(demoDays(z) - age) + "d left" };
+      if (built < z.capacity) {
+        const pct = Math.round((100 * built) / z.capacity);
+        return { key: "construction", text: (isDistrict(z) ? "Phase " + Math.min(3, 1 + Math.floor((3 * (age - demoDays(z))) / conDays(z))) + " of 3, " : "Construction ") + pct + "%" };
+      }
+      return { key: "complete", text: "Complete" };
+    }
+    const age = (t - (z.planT || z.createdT)) / DAY;
+    if (age < permitDays(z)) return { key: "permits", text: (isDistrict(z) ? "Master plan, " : "Rezoned, permits ") + Math.ceil(permitDays(z) - age) + "d left" };
+    if (built < z.capacity) return { key: "developing", text: "Developing " + Math.round((100 * built) / z.capacity) + "%" + (z.brake < 0.95 ? " · slowed, " + Math.round(100 * (z.empty || 0)) + "% empty" : "") };
+    return { key: "complete", text: "Built out" };
+  }
+  function zoneFundCost(z, t) {
+    const remaining = Math.max(0, z.capacity - zoneBuiltNow(z, t));
+    return remaining * costPerPerson(z.density, z.lines || 1) + (z.built > 0 ? 0 : z.areaM2 * TUNING.HK_DEMOLITION_PER_M2 * (isDistrict(z) ? 2 : 1));
+  }
+  function zoneIncomeYear(z) {
+    const occ = (z.occR || 0) + (z.occJ || 0);
+    return occ * (z.model === "build" ? TUNING.HK_INCOME_PER_PERSON_YEAR : TUNING.US_INCOME_PER_PERSON_YEAR) * (isDistrict(z) ? 1.5 : 1);
+  }
+
+  // Street centre lines inside a zone, read from the map's rendered road layers (zone must be on screen).
+  // The game draws roads itself (not as map layers), so read its roads file once per city:
+  // the same /data/<CITY>/roads.geojson its local data server hands to the game.
+  const ROAD_CELL = 0.002; // degrees, about 200 m
+  const ROAD_CLEAR = { highway: 16, major: 10, minor: 6 };
+  const roads = { city: null, index: null, loading: null, source: null };
+  const roadCell = (x, y) => Math.floor(x / ROAD_CELL) + ":" + Math.floor(y / ROAD_CELL);
+  function cityCode() {
+    return safe(() => api.utils.getCityCode(), null) || safe(() => api.gameState.getCityCode(), null) || safe(() => api.getCityCode(), null);
+  }
+  async function readMaybeGzip(res) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf[0] === 0x1f && buf[1] === 0x8b && typeof DecompressionStream === "function") {
+      const out = await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+      return out;
+    }
+    return new TextDecoder().decode(buf);
+  }
+  const roadUrls = (code) => dataUrls(code, "roads");
+  async function dataUrls(code, file) {
+    const urls = [];
+    const seen = safe(() => performance.getEntriesByType("resource").map((e) => e.name), []) || [];
+    for (const u of seen) if (u.includes("/" + file + ".geojson")) urls.push(u);
+    const base = new Set();
+    for (const u of seen) {
+      const m = u.match(/^(https?:\/\/(?:127\.0\.0\.1|localhost):\d+)\//);
+      if (m) base.add(m[1]);
+    }
+    // the game's preload exposes window.electronAPI; otherwise look at plain values only (no getters)
+    const own = (k) => safe(() => { const d = Object.getOwnPropertyDescriptor(window, k); return d && "value" in d ? d.value : null; }, null);
+    const isBridge = (o) => o && typeof o === "object" && typeof o.getDataServerPort === "function";
+    const bridge = isBridge(own("electronAPI")) ? own("electronAPI") : Object.keys(window).map(own).find(isBridge);
+    if (bridge) {
+      const port = await Promise.resolve(safe(() => bridge.getDataServerPort(), null)).catch(() => null);
+      if (port) base.add("http://127.0.0.1:" + port);
+    }
+    for (const b of base) urls.push(b + "/data/" + code + "/" + file + ".geojson", b + "/data/" + code + "/" + file + ".geojson.gz");
+    urls.push("/data/" + code + "/" + file + ".geojson");
+    return [...new Set(urls)];
+  }
+  function indexRoads(fc) {
+    const index = new Map();
+    let n = 0;
+    for (const f of fc.features || []) {
+      const g = f.geometry, pr = f.properties || {};
+      if (!g || pr.structure === "tunnel") continue; // towers can sit over tunnels
+      const clear = ROAD_CLEAR[pr.roadClass] || ROAD_CLEAR.minor;
+      const lines = g.type === "LineString" ? [g.coordinates] : g.type === "MultiLineString" ? g.coordinates : [];
+      for (const line of lines)
+        for (let i = 1; i < line.length; i++) {
+          const a = line[i - 1], b = line[i], sg = [a, b, clear];
+          const x0 = Math.floor(Math.min(a[0], b[0]) / ROAD_CELL), x1 = Math.floor(Math.max(a[0], b[0]) / ROAD_CELL);
+          const y0 = Math.floor(Math.min(a[1], b[1]) / ROAD_CELL), y1 = Math.floor(Math.max(a[1], b[1]) / ROAD_CELL);
+          for (let x = x0; x <= x1; x++)
+            for (let y = y0; y <= y1; y++) {
+              const k = x + ":" + y;
+              const arr = index.get(k);
+              if (arr) arr.push(sg);
+              else index.set(k, [sg]);
+            }
+          n++;
+        }
+    }
+    return { index, n };
+  }
+  function loadRoads() {
+    const code = cityCode();
+    if (!code) return Promise.resolve(false);
+    if (roads.city === code && (roads.index || roads.loading)) return roads.loading || Promise.resolve(true);
+    roads.city = code;
+    roads.index = null;
+    roads.loading = (async () => {
+      for (const url of await roadUrls(code)) {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) continue;
+          const text = await readMaybeGzip(res);
+          if (!/^\s*\{/.test(text)) continue;
+          const { index, n } = indexRoads(JSON.parse(text));
+          if (!n) continue;
+          if (roads.city !== code) return false;
+          roads.index = index;
+          roads.source = url;
+          console.log(TAG + " read " + n + " road segments for " + code);
+          return true;
+        } catch (e) {
+          /* try the next place */
+        }
+      }
+      console.warn(TAG + " could not read the roads for " + code + "; towers fall back to the game's street check");
+      return false;
+    })().finally(() => (roads.loading = null));
+    return roads.loading;
+  }
+  function roadsInPolygon(poly, padM) {
+    if (!roads.index) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of poly) {
+      minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+      minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+    }
+    const py = padM / 111320, px = py / Math.max(0.01, Math.cos(minY * RAD));
+    const out = new Set();
+    for (let x = Math.floor((minX - px) / ROAD_CELL); x <= Math.floor((maxX + px) / ROAD_CELL); x++)
+      for (let y = Math.floor((minY - py) / ROAD_CELL); y <= Math.floor((maxY + py) / ROAD_CELL); y++) for (const sg of roads.index.get(x + ":" + y) || []) out.add(sg);
+    return [...out];
+  }
+  // Zones laid out before the roads could be read get laid out again, once.
+  function fillOldZoneGaps() {
+    const L = state.ledger;
+    if (!L || state.blocked) return;
+    let n = 0;
+    for (const z of liveZones(L))
+      if (z.gapFill !== 1) {
+        const r = fillZoneGaps(z);
+        if (r.blocked) break;
+        n += r.added.length;
+      }
+    if (n) {
+      saveLedger();
+      refreshMap(true);
+      console.log(TAG + " added " + n + " bubble(s) to empty parts of zones");
+    }
+  }
+  function relayoutZones() {
+    const L = state.ledger;
+    if (!L || !roads.index) return;
+    let n = 0;
+    for (const z of liveZones(L))
+      if (layoutStale(z)) {
+        z.towers = null;
+        zoneFootprints(z);
+        n++;
+      }
+    if (n) {
+      saveLedger();
+      refreshMap(true);
+      console.log(TAG + " laid out " + n + " zone(s) along the city's streets");
+    }
+  }
+  function roadSegmentsFor(poly) {
+    const fromFile = roadsInPolygon(poly, 80);
+    if (fromFile) return fromFile; // an empty list means: no roads here
+    const map = getMap();
+    if (!map || typeof map.queryRenderedFeatures !== "function" || typeof map.project !== "function") return null;
+    const layers = (safe(() => map.getStyle().layers, []) || [])
+      .filter((l) => l.type === "line" && /road|street|highway|motorway|primary|secondary|tertiary|residential|path/i.test(l.id) && !String(l.id).startsWith("tod-"))
+      .map((l) => l.id);
+    if (!layers.length) return null;
+    const px = poly.map((c) => map.project(c));
+    const xs = px.map((q) => q.x), ys = px.map((q) => q.y);
+    const feats = safe(() => map.queryRenderedFeatures([[Math.min(...xs) - 30, Math.min(...ys) - 30], [Math.max(...xs) + 30, Math.max(...ys) + 30]], { layers }), []) || [];
+    const segs = [];
+    for (const f of feats) {
+      const g = f.geometry;
+      if (!g) continue;
+      const lines = g.type === "LineString" ? [g.coordinates] : g.type === "MultiLineString" ? g.coordinates : [];
+      for (const line of lines) for (let i = 1; i < line.length; i++) segs.push([line[i - 1], line[i]]);
+    }
+    return segs.length ? segs : null;
+  }
+  // distance (m) from point c to segment ab, plus the segment's bearing
+  function segDistance(c, a, b, kx, ky) {
+    const ax = (a[0] - c[0]) * kx, ay = (a[1] - c[1]) * ky, bx = (b[0] - c[0]) * kx, by = (b[1] - c[1]) * ky;
+    const dx = bx - ax, dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    const tt = len2 > 0 ? clamp(-(ax * dx + ay * dy) / len2, 0, 1) : 0;
+    const qx = ax + tt * dx, qy = ay + tt * dy;
+    return { d: Math.sqrt(qx * qx + qy * qy), ang: Math.atan2(dy, dx) };
+  }
+
+  // New streets for open land (rail yards, parking lots, cleared sites) inside a zone: a grid
+  // turned to match the roads around it, joined up to them. Streets the player draws count as
+  // roads, and the grid fills in around them.
+  const STREET_OPEN_M = 45; // land this far from any road counts as open
+  const BLOCK_M = { low: 75, mid: 95, high: 115, district: 135 };
+  function planStreets(z, poly, segs, kx, ky) {
+    const user = zoneUserStreets(z).filter((l) => l && l.length >= 2);
+    const userSegs = [];
+    for (const l of user) for (let i = 1; i < l.length; i++) userSegs.push([l[i - 1], l[i]]);
+    const all = (segs || []).concat(userSegs);
+    const c0 = centroid(poly);
+    const toM = (p) => [(p[0] - c0[0]) * kx, (p[1] - c0[1]) * ky];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of poly.map(toM)) {
+      minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+      minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+    }
+    const pad = STREET_OPEN_M + 20;
+    const near = all.filter(([a, b]) => {
+      const A = toM(a), B = toM(b);
+      return Math.max(A[0], B[0]) > minX - pad && Math.min(A[0], B[0]) < maxX + pad && Math.max(A[1], B[1]) > minY - pad && Math.min(A[1], B[1]) < maxY + pad;
+    });
+    // without road data from the map, ask the game about each spot (a limited number of times)
+    let gameChecks = 0;
+    const roadDist = (q) => {
+      let d = Infinity;
+      for (const [a, b] of near) d = Math.min(d, segDistance(q, a, b, kx, ky).d);
+      if (!segs && d >= STREET_OPEN_M) {
+        if (gameChecks++ > 400) return 0;
+        const hits = safe(() => api.gameState.getStreetsAt(q, STREET_OPEN_M), null);
+        if (!Array.isArray(hits)) return 0; // nothing to go on: leave it alone
+        if (hits.length) return STREET_OPEN_M / 2;
+      }
+      return d;
+    };
+    // grid direction: the most common road bearing, folded to 90°
+    let sx = 0, sy = 0;
+    for (const [a, b] of near) {
+      const dx = (b[0] - a[0]) * kx, dy = (b[1] - a[1]) * ky, len = Math.hypot(dx, dy), an = Math.atan2(dy, dx) * 4;
+      sx += len * Math.cos(an);
+      sy += len * Math.sin(an);
+    }
+    const ang = sx || sy ? Math.atan2(sy, sx) / 4 : 0;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const toLL = (u, v) => [+(c0[0] + (u * ca - v * sa) / kx).toFixed(6), +(c0[1] + (u * sa + v * ca) / ky).toFixed(6)];
+    const span = Math.hypot(maxX - minX, maxY - minY) / 2 + 10;
+    const block = BLOCK_M[z.density] || 110;
+    const offset = ((hashStr(z.id) % 1000) / 1000) * block;
+    const STEP = 8;
+    const usable = (q) => pointInPolygon(q, poly) && !(z.airports && z.airports.length && inAnyRing(q, z.airports));
+    const lines = [];
+    for (const fam of [0, 1]) {
+      for (let s = -span + offset; s <= span; s += block) {
+        const at = (t) => (fam ? toLL(s, t) : toLL(t, s));
+        let run = null;
+        const close = () => {
+          if (run && run[1] - run[0] >= block * 0.6) {
+            // reach out to the nearest road so the new street is connected
+            const grow = (t, dir) => {
+              for (let k = 0; k < 8; k++) {
+                const q = at(t + dir * STEP);
+                if (!usable(q)) break;
+                t += dir * STEP;
+                if (roadDist(q) < 5) break;
+              }
+              return t;
+            };
+            lines.push([at(grow(run[0], -1)), at(grow(run[1], 1))]);
+          }
+          run = null;
+        };
+        for (let t = -span; t <= span; t += STEP) {
+          const q = at(t);
+          if (usable(q) && roadDist(q) >= STREET_OPEN_M) run = run ? [run[0], t] : [t, t];
+          else close();
+        }
+        close();
+      }
+    }
+    return lines.concat(user);
+  }
+
+  // ---------------------------------------------------------------- building layout
+  // With road data, buildings go on lots along every street front, the way real blocks fill
+  // up: each lot faces its street, set back a little, with frontages and depths that vary.
+  // Leftover land inside big blocks gets a few larger lots. Without road data they scatter.
+  const LOT = {
+    low: { f: [8, 20], d: [10, 18], gap: [0, 2], set: [1, 3] },
+    mid: { f: [14, 38], d: [14, 26], gap: [0, 3], set: [1, 3] },
+    high: { f: [18, 46], d: [18, 36], gap: [1, 5], set: [2, 5] },
+    district: { f: [24, 56], d: [24, 46], gap: [2, 6], set: [2, 6] },
+  };
+  const MAX_LOTS = 700;
+  const TOWER_MIN_WIDTH_M = 30; // narrower lots get mid-rise instead of a tower
+  const TOWER_MAX_SLENDER = 6; // a tower is at most 6 times as tall as its lot is wide
+  // Lot sizes by what goes on them: towers need big lots so they get a wide base.
+  const LOT_CLASS = {
+    tower: { high: { f: [34, 60], d: [30, 50] }, district: { f: [40, 70], d: [36, 60] } },
+    mid: { f: [16, 36], d: [16, 28] },
+    low: { f: [9, 20], d: [11, 18] },
+  };
+  // chance of [tower, mid] by distance tier; the rest is low-rise
+  const CLASS_ODDS = {
+    high: [[0.55, 0.3], [0.3, 0.45], [0.1, 0.45]],
+    district: [[0.7, 0.22], [0.45, 0.35], [0.15, 0.45]],
+    mid: [[0, 0.8], [0, 0.7], [0, 0.55]],
+    low: [[0, 0], [0, 0], [0, 0]],
+  };
+  function lotClass(z, tier, rnd, dmin) {
+    const base = (CLASS_ODDS[z.density] || CLASS_ODDS.high)[Math.max(0, tier)] || [0, 0];
+    // towers crowd around the station: much likelier in the first 250 m, rarer further out
+    const near = dmin == null ? 1 : clamp(1.5 - dmin / 400, 0.3, 1.5);
+    const tw = Math.min(0.9, base[0] * near);
+    const odds = [tw, Math.min(1 - tw, base[1])];
+    const x = rnd();
+    return x < odds[0] ? "tower" : x < odds[0] + odds[1] ? "mid" : "low";
+  }
+  function lotDims(z, cls, rnd) {
+    const P = LOT[z.density] || LOT.high;
+    const C = cls === "tower" ? LOT_CLASS.tower[z.density] || LOT_CLASS.tower.high : z.density === "low" && cls === "low" ? P : LOT_CLASS[cls];
+    return { f: rr(rnd, C.f), d: rr(rnd, C.d) };
+  }
+  const LAYOUT_VERSION = 6; // 4: towers no longer squeezed by short road pieces; 5: funded towers build to the limit; 6: airport surfaces
+  // rezoned zones are unchanged by 5, so only funded ones are laid out again
+  const layoutStale = (z) => {
+    const v = z.layout || 0;
+    return v < 4 || (v < 5 && z.model === "build") || (v < 6 && nearRunway(z)) || v > LAYOUT_VERSION;
+  };
+  // only zones under an airport surface change with 6
+  const nearRunway = (z) => !!(z.heightCap || (runways.list && z.polygon.concat([z.center || centroid(z.polygon)]).some((q) => airAt(q) < Infinity)));
+  const rr = (rnd, [a, b]) => a + rnd() * (b - a);
+  function placeTowers(z) {
+    const poly = z.polygon;
+    const rnd = seededRandom(hashStr(z.id));
+    const lat0 = poly[0][1];
+    const kx = 111320 * Math.cos(lat0 * RAD), ky = 111320;
+    const type = ZONE_TYPES[z.type] || ZONE_TYPES.mixed;
+    const dens = DENSITIES[z.density] || DENSITIES.high;
+    const spts = z.stationPts && z.stationPts.length ? z.stationPts : null;
+    const gameSegs = roadSegmentsFor(poly);
+    z.layout = roads.index ? LAYOUT_VERSION : 1;
+    z.streets = planStreets(z, poly, gameSegs, kx, ky);
+    const newSegs = [];
+    for (const l of z.streets) for (let i = 1; i < l.length; i++) newSegs.push([l[i - 1], l[i], 6]);
+    const segs = gameSegs || newSegs.length ? (gameSegs || []).concat(newSegs) : null;
+    const lots = gameSegs && segs.length ? placeLots(z, poly, segs, kx, ky, rnd, spts, dens, type) : null;
+    return lots && lots.length >= 3 ? lots : scatterTowers(z, poly, segs, gameSegs, kx, ky, rnd, spts, dens, type);
+  }
+  function placeLots(z, poly, segs, kx, ky, rnd, spts, dens, type) {
+    const c0 = centroid(poly);
+    const M = (p) => [(p[0] - c0[0]) * kx, (p[1] - c0[1]) * ky];
+    const LL = (x, y) => [+(c0[0] + x / kx).toFixed(6), +(c0[1] + y / ky).toFixed(6)];
+    const polyM = poly.map(M);
+    const airM = (z.airports || []).map((r) => r.map(M));
+    const stM = (spts || []).map(M);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of polyM) {
+      minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+      minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+    }
+    const P = LOT[z.density] || LOT.high;
+    // streets in metres, with a 40 m grid for quick lookups
+    const S = [];
+    for (const [a, b, cl] of segs) {
+      const A = M(a), B = M(b);
+      if (Math.max(A[0], B[0]) < minX - 80 || Math.min(A[0], B[0]) > maxX + 80 || Math.max(A[1], B[1]) < minY - 80 || Math.min(A[1], B[1]) > maxY + 80) continue;
+      S.push({ A, B, cl: cl || 7 });
+    }
+    const segDist = (p, s) => {
+      const dx = s.B[0] - s.A[0], dy = s.B[1] - s.A[1], l2 = dx * dx + dy * dy || 1;
+      const t = clamp(((p[0] - s.A[0]) * dx + (p[1] - s.A[1]) * dy) / l2, 0, 1);
+      return Math.hypot(s.A[0] + t * dx - p[0], s.A[1] + t * dy - p[1]);
+    };
+    // above-ground tracks and stations are obstacles too (tunnels are fine to build over)
+    for (const tr of safe(() => api.gameState.getTracks(), []) || []) {
+      const c = tr && tr.coords;
+      if (!Array.isArray(c) || c.length < 2) continue;
+      if (/tunnel|underground|cut/i.test(String(tr.trackType || tr.buildType || ""))) continue;
+      const e0 = Number(tr.startElevation), e1 = Number(tr.endElevation);
+      if (Number.isFinite(e0) && Number.isFinite(e1) && Math.max(e0, e1) < -4) continue;
+      for (let i = 1; i < c.length; i++) {
+        const A = M(c[i - 1]), B = M(c[i]);
+        if (Math.max(A[0], B[0]) < minX - 80 || Math.min(A[0], B[0]) > maxX + 80 || Math.max(A[1], B[1]) < minY - 80 || Math.min(A[1], B[1]) > maxY + 80) continue;
+        S.push({ A, B, cl: 9, transit: true });
+      }
+    }
+    const nTransit = S.filter((x) => x.transit).length;
+    if (nTransit)
+      for (const st of zoneStationsAll()) {
+        const P0 = M(st.coords);
+        if (P0[0] < minX - 80 || P0[0] > maxX + 80 || P0[1] < minY - 80 || P0[1] > maxY + 80) continue;
+        // only stations on an above-ground track: keep a platform-sized space around them
+        if (S.some((x) => x.transit && segDist(P0, x) < 40)) S.push({ A: P0, B: P0, cl: 35, transit: true });
+      }
+    const SG = 40, sgrid = new Map();
+    S.forEach((s, i) => {
+      for (let x = Math.floor(Math.min(s.A[0], s.B[0]) / SG); x <= Math.floor(Math.max(s.A[0], s.B[0]) / SG); x++)
+        for (let y = Math.floor(Math.min(s.A[1], s.B[1]) / SG); y <= Math.floor(Math.max(s.A[1], s.B[1]) / SG); y++) {
+          const k = x + ":" + y;
+          (sgrid.get(k) || sgrid.set(k, []).get(k)).push(i);
+        }
+    });
+    const nearSegs = (p, r) => {
+      const out = new Set();
+      for (let x = Math.floor((p[0] - r) / SG); x <= Math.floor((p[0] + r) / SG); x++) for (let y = Math.floor((p[1] - r) / SG); y <= Math.floor((p[1] + r) / SG); y++) for (const i of sgrid.get(x + ":" + y) || []) out.add(i);
+      return out;
+    };
+    // does segment s come within pad metres of lot o? (exact: clip it against the grown rectangle)
+    const segHitsLot = (o, s, pad) => {
+      const loc = (q) => [(q[0] - o.cx) * o.ux + (q[1] - o.cy) * o.uy, -(q[0] - o.cx) * o.uy + (q[1] - o.cy) * o.ux];
+      const [x0, y0] = loc(s.A), [x1, y1] = loc(s.B);
+      const X = o.hu + pad, Y = o.hv + pad, dx = x1 - x0, dy = y1 - y0;
+      let t0 = 0, t1 = 1;
+      for (const [p, q] of [[-dx, x0 + X], [dx, X - x0], [-dy, y0 + Y], [dy, Y - y0]]) {
+        if (p === 0) {
+          if (q < 0) return false;
+        } else {
+          const r = q / p;
+          if (p < 0) t0 = Math.max(t0, r);
+          else t1 = Math.min(t1, r);
+          if (t0 > t1) return false;
+        }
+      }
+      return true;
+    };
+    const clearOf = (o) => {
+      for (const i of nearSegs([o.cx, o.cy], o.hu + o.hv + 40)) if (segHitsLot(o, S[i], S[i].cl)) return false;
+      return true;
+    };
+    const distStation = (x, y) => {
+      if (!stM.length) return 0;
+      let d = Infinity;
+      for (const sp of stM) d = Math.min(d, Math.hypot(sp[0] - x, sp[1] - y));
+      return d;
+    };
+    // lots already placed, in a 60 m grid; overlap by separating axes
+    const LG = 60, lgrid = new Map(), lots = [];
+    const corners = (o) => [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => [o.cx + a * o.hu * o.ux - b * o.hv * o.uy, o.cy + a * o.hu * o.uy + b * o.hv * o.ux]);
+    const overlaps = (o, q) => {
+      for (const [ax, ay] of [[o.ux, o.uy], [-o.uy, o.ux], [q.ux, q.uy], [-q.uy, q.ux]]) {
+        const proj = (r) => r.hu * Math.abs(r.ux * ax + r.uy * ay) + r.hv * Math.abs(-r.uy * ax + r.ux * ay);
+        if (Math.abs((q.cx - o.cx) * ax + (q.cy - o.cy) * ay) >= proj(o) + proj(q) + 1.5) return false;
+      }
+      return true;
+    };
+    const lotKeys = (o) => {
+      const r = o.hu + o.hv, keys = [];
+      for (let x = Math.floor((o.cx - r) / LG); x <= Math.floor((o.cx + r) / LG); x++) for (let y = Math.floor((o.cy - r) / LG); y <= Math.floor((o.cy + r) / LG); y++) keys.push(x + ":" + y);
+      return keys;
+    };
+    const tryLot = (o) => {
+      const cs = corners(o);
+      if (!cs.every((q) => pointInPolygon(q, polyM))) return false;
+      if (airM.length && (cs.some((q) => inAnyRing(q, airM)) || inAnyRing([o.cx, o.cy], airM))) return false;
+      const dmin = distStation(o.cx, o.cy);
+      if (stM.length && tierOf(dmin) < 0) return false;
+      if (!clearOf(o)) return false;
+      // the airport surface over the lot (its lowest corner): too low to build means no lot
+      const air = Math.min(zoneAirAt(z, LL(o.cx, o.cy)), ...cs.map((q) => zoneAirAt(z, LL(q[0], q[1]))));
+      if (air < MIN_BUILD_H) return false;
+      const keys = lotKeys(o);
+      const seen = new Set();
+      for (const k of keys) for (const q of lgrid.get(k) || []) if (!seen.has(q) && (seen.add(q), overlaps(o, q))) return false;
+      for (const k of keys) (lgrid.get(k) || lgrid.set(k, []).get(k)).push(o);
+      o.dmin = dmin;
+      o.air = air;
+      o.cs = cs;
+      lots.push(o);
+      return true;
+    };
+    // walk both sides of every street: big roads first, they get first pick of the corners
+    const order = S.map((s, i) => i).filter((i) => !S[i].transit).sort((i, j) => S[j].cl - S[i].cl || rnd() - 0.5);
+    for (const i of order) {
+      if (lots.length >= MAX_LOTS) break;
+      const s = S[i];
+      const dx = s.B[0] - s.A[0], dy = s.B[1] - s.A[1], len = Math.hypot(dx, dy);
+      if (len < P.f[0] * 0.8) continue;
+      const ux = dx / len, uy = dy / len;
+      for (const side of [1, -1]) {
+        let t = rnd() * 3;
+        while (t < len - P.f[0] * 0.6 && lots.length < MAX_LOTS) {
+          const here = distStation(s.A[0] + ux * t - uy * side * 20, s.A[1] + uy * t + ux * side * 20);
+          let cls = lotClass(z, stM.length ? tierOf(here) : 0, rnd, stM.length ? here : null);
+          let f = 0;
+          const set = rr(rnd, P.set);
+          let placed = false;
+          // towers take as much of the block as they can get, right out to the next street;
+          // other lots try their size, then a shallower one, then a smaller class
+          const tries = [];
+          if (cls === "tower") {
+            const big = z.density === "district" ? 1.25 : 1;
+            for (const fm of [110, 85, 65, 50, 38]) for (const dm of [70, 52, 40, 30]) tries.push(["tower", fm * big, dm * big]);
+            tries.sort((a, b) => b[1] * b[2] - a[1] * a[2]);
+            tries.length = 14;
+          } else {
+            const dm = lotDims(z, cls, rnd);
+            tries.push([cls, dm.f, dm.d], [cls, dm.f, dm.d * 0.75]);
+          }
+          if (cls !== "low") {
+            const dm = lotDims(z, cls === "tower" ? "mid" : "low", rnd);
+            tries.push([cls === "tower" ? "mid" : "low", dm.f, dm.d]);
+          }
+          for (const [c2, fm, dp] of tries) {
+            // City road data comes in short pieces, so a tower may run on past the end of this one;
+            // clearOf still keeps it off the cross street. Other lots stop at the end of the piece.
+            f = c2 === "tower" ? fm : Math.min(fm, len - t);
+            if (f < fm * 0.6) continue;
+            if (c2 === "tower" && Math.min(f, dp) < TOWER_MIN_WIDTH_M) continue;
+            const st = c2 === "tower" ? Math.min(set, 2) : set; // towers sit at the sidewalk
+            const off = s.cl + st + dp / 2;
+            const o = { cx: s.A[0] + ux * (t + f / 2) - uy * side * off, cy: s.A[1] + uy * (t + f / 2) + ux * side * off, hu: f / 2, hv: dp / 2, ux, uy, cls: c2 };
+            if ((placed = tryLot(o))) break;
+          }
+          t += placed ? f + rr(rnd, P.gap) : 4;
+        }
+      }
+    }
+    // fill what is left inside big blocks with larger lots turned to the nearest street
+    for (let k = 0; k < 500 && lots.length < MAX_LOTS; k++) {
+      const p = [minX + rnd() * (maxX - minX), minY + rnd() * (maxY - minY)];
+      if (!pointInPolygon(p, polyM)) continue;
+      let best = null;
+      for (const i of nearSegs(p, 120)) {
+        if (S[i].transit) continue;
+        const d = segDist(p, S[i]);
+        if (!best || d < best.d) best = { d, s: S[i] };
+      }
+      const dp0 = distStation(p[0], p[1]);
+      const cls = lotClass(z, stM.length ? Math.max(0, tierOf(dp0)) : 0, rnd, stM.length ? dp0 : null);
+      const dm = lotDims(z, cls, rnd);
+      const hu = dm.f / 2, hv = dm.d / 2;
+      let ux = 1, uy = 0;
+      if (best) {
+        const dx = best.s.B[0] - best.s.A[0], dy = best.s.B[1] - best.s.A[1], l = Math.hypot(dx, dy) || 1;
+        ux = dx / l;
+        uy = dy / l;
+      }
+      tryLot({ cx: p[0], cy: p[1], hu, hv, ux, uy, cls });
+    }
+    // building starts near the station and spreads outward
+    const out = lots.map((o) => ({ o, key: o.dmin * (0.6 + 0.8 * rnd()) }));
+    out.sort((a, b) => a.key - b.key);
+    return out.map(({ o }) => {
+      const tier = stM.length ? tierOf(o.dmin) : 0;
+      const ring = closeRing(o.cs.map((q) => LL(q[0], q[1])));
+      const hgt = lotHeight(z, dens, type, tier, o.dmin, rnd, o.cls, o.air);
+      return { ring, height: Math.min(hgt, Math.round(Math.max(20, 2 * TOWER_MAX_SLENDER * Math.min(o.hu, o.hv)))) }; // never pencil-thin
+    });
+  }
+  // Heights vary within a zone: towers cluster near the station, with mid-rise and low infill
+  // mixed in even in a high-rise zone.
+  // Tower heights follow a long tail like real cities: most are 60-130 m, fewer reach 150-250 m
+  // and only the odd landmark goes beyond. A higher height limit lets the tail reach further but
+  // keeps it rare; nothing piles up at the limit. Lots by the station start a bit taller.
+  const TOWER_TAIL = { high: { hmin: 55, alpha: 2.4 }, district: { hmin: 75, alpha: 2.2 } };
+  // Funded (Hong Kong style) zones build out to the height limit, as public and railway
+  // developments do: towers land at 70-100% of the limit (the distance tiers still step them down).
+  // Applies only when there is a limit to build to (a height limit or an airport cap).
+  function hkCeiling(z, air) {
+    if (z.model !== "build" || !TOWER_TAIL[z.density]) return 0;
+    // an airport limit counts only where it is lower than this density's usual tallest towers
+    const lim = Math.min(air || Infinity, z.heightCap || Infinity);
+    const cap = lim < DENSITIES[z.density].height[1] ? lim : Infinity;
+    const M = Math.min(z.maxHeight || Infinity, cap);
+    return isFinite(M) && M > TOWER_TAIL[z.density].hmin * 1.1 ? Math.min(M, MAX_BUILDING_M) : 0;
+  }
+  // Taller towers, so fewer of them: some tower lots get a podium block instead, keeping a funded
+  // zone's tower volume near what the usual mix gives. Lots stay the same, so a new limit only
+  // changes heights.
+  function hkTowerShare(z, air) {
+    const M = hkCeiling(z, air);
+    if (!M) return 1;
+    const { hmin, alpha } = TOWER_TAIL[z.density];
+    const r = hmin / M;
+    const usual = ((alpha * hmin) / (alpha - 1)) * (1 - Math.pow(r, alpha - 1)) / (1 - Math.pow(r, alpha)); // mean of the capped tail
+    return clamp(usual / (0.85 * M), 0.65, 1);
+  }
+  function towerHeight(z, dmin, u, mul, air) {
+    const hk = hkCeiling(z, air);
+    if (hk) {
+      if ((u * 9973) % 1 > hkTowerShare(z, air)) return z.density === "district" ? 30 + u * 35 : 20 + u * 22;
+      return hk * (0.7 + 0.3 * u);
+    }
+    const t = TOWER_TAIL[z.density];
+    const prox = clamp(1.25 - (dmin || 0) / 800, 0.7, 1.25);
+    const hmin = t.hmin * prox * (mul || 1);
+    let M = Math.min(MAX_BUILDING_M, z.maxHeight || MAX_BUILDING_M);
+    if (z.heightCap) M = Math.min(M, z.heightCap);
+    if (air) M = Math.min(M, air);
+    if (M <= hmin * 1.1) return M * (0.8 + 0.2 * u);
+    const q = u * (1 - Math.pow(hmin / M, t.alpha)); // Pareto cut off at the limit
+    return hmin * Math.pow(1 - q, -1 / t.alpha);
+  }
+  function lotHeight(z, dens, type, tier, dmin, rnd, cls, air) {
+    let r1 = rnd();
+    const r2 = rnd();
+    // the lot was sized for this: pick a roll inside that class's height band for this density
+    // (District's mid band ends at 0.3, so mid lots there use 0.2; 0.3 used to give them tower heights)
+    if (cls) r1 = cls === "tower" ? 0.99 : cls === "mid" ? (z.density === "mid" ? 0.5 : z.density === "district" ? 0.2 : 0.3) : 0.05;
+    const [h0, h1] = dens.height;
+    let hgt;
+    if (z.density === "high") hgt = r1 < 0.16 ? 9 + r2 * 10 : r1 < 0.42 ? 20 + r2 * 22 : towerHeight(z, dmin, r2, type.heightMul, air);
+    else if (z.density === "district") hgt = r1 < 0.1 ? 15 + r2 * 15 : r1 < 0.3 ? 30 + r2 * 35 : towerHeight(z, dmin, r2, type.heightMul, air);
+    else if (z.density === "mid") hgt = r1 < 0.25 ? 9 + r2 * 7 : r1 < 0.9 ? h0 + r2 * (h1 - h0) : 32 + r2 * 12;
+    else hgt = r1 < 0.3 ? 6 + r2 * 3 : h0 + r2 * (h1 - h0);
+    hgt = Math.max(6, hgt * TIERS[tier].taper);
+    const capKey = z.model === "rezone" ? TIERS[tier].rezoneCap : null;
+    if (capKey && DENSITIES[capKey].height[1] < hgt) hgt = DENSITIES[capKey].height[0] + r2 * (DENSITIES[capKey].height[1] - DENSITIES[capKey].height[0]);
+    if (z.heightCap && hgt > z.heightCap) hgt = z.heightCap * (0.7 + 0.3 * r2);
+    if (z.maxHeight && hgt > z.maxHeight) hgt = z.maxHeight * (0.75 + 0.25 * r2); // the zone's height limit
+    if (air && hgt > air) hgt = Math.max(Math.min(6, air), air * (0.85 + 0.15 * r2)); // the airport surface: the tallest sit just under it
+    return Math.round(Math.min(hgt, MAX_BUILDING_M));
+  }
+  // Fallback without road data: scattered towers kept off the streets the game reports.
+  function scatterTowers(z, poly, segs, gameSegs, kx, ky, rnd, spts, dens, type) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of poly) {
+      minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+      minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+    }
+    let streetChecks = 0;
+    const target = Math.min(z.density === "low" ? 140 : 90, Math.max(4, Math.round(polygonAreaM2(poly) / (z.density === "low" ? 2500 : z.density === "mid" ? 4000 : 6000))));
+    const out = [];
+    for (let tries = 0; tries < target * 40 && out.length < target; tries++) {
+      const c = [minX + rnd() * (maxX - minX), minY + rnd() * (maxY - minY)];
+      if (!pointInPolygon(c, poly)) continue;
+      const w = dens.size[0] + rnd() * (dens.size[1] - dens.size[0]) * 1.3;
+      const d = dens.size[0] + rnd() * (dens.size[1] - dens.size[0]) * 0.8;
+      if (out.some((o) => distM(o.center, c) < Math.max(w, d) + o.size + 6)) continue;
+      let tier = 0, dmin = 0;
+      if (spts) {
+        dmin = Infinity;
+        for (const sp of spts) dmin = Math.min(dmin, distM(c, sp));
+        tier = tierOf(dmin);
+        if (tier < 0) continue;
+      }
+      if (z.airports && z.airports.length && inAnyRing(c, z.airports)) continue;
+      const air = zoneAirAt(z, c);
+      if (air < MIN_BUILD_H) continue;
+      let ang = rnd() * Math.PI;
+      if (segs) {
+        let best = null;
+        for (const sg of segs) {
+          const r = segDistance(c, sg[0], sg[1], kx, ky);
+          r.gap = r.d - (sg[2] || 7);
+          if (!best || r.gap < best.gap) best = r;
+        }
+        if (best && best.gap < Math.max(w, d)) continue;
+        if (best) ang = best.ang;
+      }
+      if (!gameSegs && streetChecks < 250) {
+        streetChecks++;
+        const near = safe(() => api.gameState.getStreetsAt(c, Math.max(w, d) + 7), []) || [];
+        if (near.length) continue;
+      }
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const ring = [[-w, -d], [w, -d], [w, d], [-w, d]].map(([x, y]) => [+(c[0] + (x * ca - y * sa) / kx).toFixed(6), +(c[1] + (x * sa + y * ca) / ky).toFixed(6)]);
+      if (!ring.every((q) => pointInPolygon(q, poly))) continue;
+      out.push({ center: c, size: Math.max(w, d), ring: closeRing(ring), height: Math.min(lotHeight(z, dens, type, tier, dmin, rnd, null, air), Math.round(Math.max(20, 2 * TOWER_MAX_SLENDER * Math.min(w, d)))), order: (dmin || 0) * (0.6 + 0.8 * rnd()) }); // near the station first
+    }
+    out.sort((x, y) => x.order - y.order);
+    return out.map((t) => ({ ring: t.ring, height: t.height }));
+  }
+
+  // Height limits a zone can be given (towers only; low and mid-rise are under all of them).
+  const MAX_BUILDING_M = 550; // nothing anywhere goes above this
+  const HEIGHT_LIMITS = [null, 400, 300, 200, 150, 100, 60];
+  const limitLabel = (v) => (v ? v + " m" : MAX_BUILDING_M + " m (max)");
+  const limitOptions = (density) => HEIGHT_LIMITS.filter((v) => !v || v < Math.min(MAX_BUILDING_M, DENSITIES[density].height[1] * 1.45)).map((v) => ({ value: v, label: limitLabel(v) }));
+  // A lower height limit fits fewer people: towers are only part of a zone, so capacity never
+  // drops below 45%.
+  function heightFactor(density, maxH) {
+    if (!maxH || (density !== "high" && density !== "district")) return 1;
+    const typical = Math.min(MAX_BUILDING_M, DENSITIES[density].height[1] * 1.45) * 0.8;
+    return clamp(0.45 + (0.55 * maxH) / typical, 0.45, 1);
+  }
+  const round100 = (n) => Math.round(n / 100) * 100;
+  function setZoneMaxHeight(zid, v) {
+    const z = state.ledger && activeZone(state.ledger, zid);
+    if (!z) return;
+    v = v || null;
+    if (v === (z.maxHeight || null)) return;
+    const t = nowT();
+    const builtNow = zoneBuiltNow(z, t);
+    const occ = (z.occR || 0) + (z.occJ || 0);
+    const ratio = airFactor(z, z.density, v) / Math.max(0.01, airFactor(z, z.density, z.maxHeight));
+    const oldCap = z.capacity;
+    const r = resizeZone(z, round100(oldCap * ratio), t, "raise the limit");
+    if (!r) return;
+    if (z.openCap) z.openCap = round100(z.openCap * ratio);
+    z.maxHeight = v;
+    notify(z.name + ": height limit " + limitLabel(v) + ", room for " + fmt(r.cap) + " people (was " + fmt(oldCap) + ")" + (r.paid ? ", cost " + money(r.paid) : r.refund ? ", " + money(r.refund) + " refunded" : "") + ".");
+    z.towers = null; // same lots, new heights
+    zoneFootprints(z);
+    saveLedger();
+    emit();
+    refreshMap(true);
+  }
+  // Changes a zone's room for people. Funded zones pay for added space and get unbuilt space
+  // refunded; what is built stays, and construction keeps its finish date. Null if unaffordable.
+  function resizeZone(z, want, t, what) {
+    const builtNow = zoneBuiltNow(z, t);
+    const occ = (z.occR || 0) + (z.occJ || 0);
+    const oldCap = z.capacity;
+    const cap = Math.max(TUNING.ZONE_MIN_CAPACITY, Math.ceil(occ / 100) * 100, want);
+    let paid = 0, refund = 0;
+    if (z.model === "build") {
+      const cpp = costPerPerson(z.density, z.lines || 1);
+      if (cap > oldCap) {
+        paid = (cap - oldCap) * cpp;
+        if (safe(() => api.gameState.getBudget(), Infinity) < paid) {
+          notify("Not enough money to " + what + " (" + money(paid) + " needed).", "error");
+          return null;
+        }
+        safe(() => api.actions.subtractMoney(Math.round(paid)));
+        z.spent = (z.spent || 0) + paid;
+      } else {
+        refund = Math.max(0, oldCap - Math.max(cap, builtNow)) * cpp; // only space not yet built
+        if (refund > 0) safe(() => api.actions.addMoney(Math.round(refund)));
+        z.spent = Math.max(0, (z.spent || 0) - refund);
+      }
+      // keep what is built and when it finishes; extra space on a finished zone gets built now
+      const bn = Math.min(builtNow, cap);
+      const pr = clamp(((t - z.buildStartT) / DAY - demoDays(z)) / conDays(z), 0, 1);
+      if (pr >= 1) {
+        z.buildFrom = bn;
+        if (cap > bn) z.buildStartT = t - demoDays(z) * DAY;
+      } else if (pr > 0) z.buildFrom = clamp((bn - cap * pr) / (1 - pr), 0, bn);
+      else z.buildFrom = Math.min(z.buildFrom || 0, cap);
+    } else z.built = Math.min(z.built || 0, cap);
+    z.capacity = cap;
+    return { cap, paid, refund };
+  }
+
+
+
+  // ---------------------------------------------------------------- building massing
+  // Each lot becomes one of many building types, picked from a hash of the lot so it looks the
+  // same every time. Mostly 2020s styles: glass boxes, twisting and Y-shaped supertalls, stacked
+  // "Jenga" towers, sky bridges and sky gardens, cantilevers, blades, wedges, notched slender
+  // towers, 5-over-1 blocks, mass timber, zigzag facades, gateways and modern townhouses.
+  const PART = { podium: 0, body: 1, band: 2, top: 3, roof: 4, spire: 5, core: 6, crane: 7, jib: 8, glass: 9, stone: 10, dark: 11, green: 12, wood: 13, white: 14, accent: 15 };
+  const BODY_KINDS = [PART.body, PART.glass, PART.stone, PART.dark];
+  const MODERN_KINDS = [PART.glass, PART.glass, PART.white, PART.dark, PART.body, PART.wood, PART.accent];
+  function hashRing(ring) {
+    let hsh = 2166136261;
+    const s = ring[0][0].toFixed(6) + "," + ring[0][1].toFixed(6) + "," + ring[2][0].toFixed(6);
+    for (let i = 0; i < s.length; i++) hsh = Math.imul(hsh ^ s.charCodeAt(i), 16777619);
+    return hsh >>> 0;
+  }
+  function ringFrame(ring) {
+    const [p0, p1, , p3] = ring;
+    const c = [(ring[0][0] + ring[2][0]) / 2, (ring[0][1] + ring[2][1]) / 2];
+    const u = [(p1[0] - p0[0]) / 2, (p1[1] - p0[1]) / 2], v = [(p3[0] - p0[0]) / 2, (p3[1] - p0[1]) / 2];
+    const kx = 111320 * Math.cos(c[1] * RAD);
+    return { c, u, v, lu: Math.hypot(u[0] * kx, u[1] * 111320), lv: Math.hypot(v[0] * kx, v[1] * 111320) };
+  }
+  // points in footprint units: u (along the street) and v (depth) run from -1 to 1
+  const fpt = (f, a, b) => [+(f.c[0] + a * f.u[0] + b * f.v[0]).toFixed(7), +(f.c[1] + a * f.u[1] + b * f.v[1]).toFixed(7)];
+  const ringOf = (f, pts) => closeRing(pts.map(([a, b]) => fpt(f, a, b)));
+  const subRect = (f, u0, u1, v0, v1) => ringOf(f, [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+  const boxAt = (f, cu, cv, hu, hv) => subRect(f, cu - hu, cu + hu, cv - hv, cv + hv);
+  // a shape drawn in metres around (cu, cv), turned by ang, so it keeps its shape on any lot
+  const polyM = (f, cu, cv, pts, ang = 0) => {
+    const c = Math.cos(ang), s = Math.sin(ang);
+    return ringOf(f, pts.map(([x, y]) => [cu + (x * c - y * s) / f.lu, cv + (x * s + y * c) / f.lv]));
+  };
+  const rectM = (hx, hy) => [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+  const ngonM = (rM, n, a0 = 0) => Array.from({ length: n }, (_, i) => [Math.cos(a0 + (i / n) * Math.PI * 2) * rM, Math.sin(a0 + (i / n) * Math.PI * 2) * rM]);
+  function stadiumM(hx, hy, rad, n = 4) {
+    rad = Math.min(rad, hx * 0.98, hy * 0.98);
+    const pts = [];
+    for (const [x, y, a0] of [[hx - rad, hy - rad, 0], [-hx + rad, hy - rad, Math.PI / 2], [-hx + rad, -hy + rad, Math.PI], [hx - rad, -hy + rad, Math.PI * 1.5]])
+      for (let i = 0; i <= n; i++) {
+        const a = a0 + (i / n) * (Math.PI / 2);
+        pts.push([x + Math.cos(a) * rad, y + Math.sin(a) * rad]);
+      }
+    return pts;
+  }
+  // a circle or ellipse that stays round on the ground whatever the lot's proportions
+  function roundAt(f, cu, cv, rM, n) {
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      pts.push([cu + (Math.cos(a) * rM) / f.lu, cv + (Math.sin(a) * rM) / f.lv]);
+    }
+    return ringOf(f, pts);
+  }
+  function chamferAt(f, cu, cv, hu, hv, cutM) {
+    const cu2 = Math.min(hu * 0.45, cutM / f.lu), cv2 = Math.min(hv * 0.45, cutM / f.lv);
+    return ringOf(f, [[cu - hu + cu2, cv - hv], [cu + hu - cu2, cv - hv], [cu + hu, cv - hv + cv2], [cu + hu, cv + hv - cv2], [cu + hu - cu2, cv + hv], [cu - hu + cu2, cv + hv], [cu - hu, cv + hv - cv2], [cu - hu, cv - hv + cv2]]);
+  }
+  function towerMassing(ring, H) {
+    let seed = hashRing(ring);
+    const r = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+    const pick = (opts) => {
+      let tot = 0;
+      for (const o of opts) tot += o[1];
+      let x = r() * tot;
+      for (const o of opts) if ((x -= o[1]) <= 0) return o[0];
+      return opts[0][0];
+    };
+    const anyOf = (arr) => arr[Math.floor(r() * arr.length)];
+    const f = ringFrame(ring);
+    const parts = [];
+    const add = (rg, base, top, k, holes) => top > base + 0.2 && parts.push({ ring: rg, base, top, k, holes });
+    const body = r() < 0.7 ? anyOf(MODERN_KINDS) : BODY_KINDS[Math.floor(r() * BODY_KINDS.length)];
+    const bands = r() < 0.2;
+    const shaft = (rg, base, top, k) => {
+      if (!bands) return add(rg, base, top, k);
+      const step = Math.max(3.5 * (4 + Math.floor(r() * 3)), (top - base) / 18);
+      let b = base;
+      while (top - b > step + 2) {
+        add(rg, b, b + step - 0.7, k);
+        add(rg, b + step - 0.7, b + step, PART.band);
+        b += step;
+      }
+      add(rg, b, top, k);
+    };
+    const roofBox = (cu, cv, top, s) => {
+      const hu = Math.min(s, 0.92 - Math.abs(cu)), hv = Math.min(s * (f.lu / f.lv), 0.92 - Math.abs(cv));
+      if (hu > 0.02 && hv > 0.02) add(boxAt(f, cu, cv, hu, hv), top, top + 2.5 + r() * 2, PART.roof);
+    };
+    const greenRoof = (rg, top) => add(rg, top, top + 0.8, PART.green);
+    const big = f.lu > 15 && f.lv > 12;
+
+    if (H < 45) {
+      const form = pick([
+        ["block", 2], ["row", f.lu > 14 ? 3 : 0], ["courtyard", big ? 2 : 0], ["ell", 1], ["terrace", H > 15 ? 1 : 0], ["retail", H > 14 ? 2 : 0],
+        ["fiveOverOne", big && H > 12 ? 6 : 0], ["ublock", big ? 3 : 0], ["zigzag", f.lu > 18 ? 3 : 0], ["corner", 3], ["timber", 3],
+        ["gateway", f.lu > 24 && H > 13 ? 2 : 0], ["pavilion", H < 14 ? 3 : 0], ["modular", H > 9 ? 3 : 0], ["greenstep", H > 12 ? 2 : 0], ["townhomes", f.lu > 14 && H < 18 ? 3 : 0],
+      ]);
+      const lowKind = () => anyOf(r() < 0.75 ? MODERN_KINDS : BODY_KINDS);
+      if (form === "row") {
+        // narrow attached buildings, each its own height and colour
+        const n = Math.max(2, Math.min(6, Math.round((f.lu * 2) / (7 + r() * 8))));
+        let u = -1;
+        for (let i = 0; i < n; i++) {
+          const w = i === n - 1 ? 1 - u : (2 / n) * (0.75 + r() * 0.5);
+          const hh = Math.max(6, H * (0.7 + r() * 0.5));
+          add(subRect(f, u, Math.min(1, u + w), -1, 1 - r() * 0.3), 0, hh, lowKind());
+          u += w;
+          if (u >= 1) break;
+        }
+      } else if (form === "courtyard") {
+        const iu = 1 - Math.min(0.6, 14 / f.lu), iv = 1 - Math.min(0.6, 14 / f.lv);
+        const outer = subRect(f, -1, 1, -1, 1), hole = subRect(f, -iu, iu, -iv, iv).reverse();
+        add(outer, 0, H, body, [hole]);
+        if (r() < 0.5) add(subRect(f, -1, 1, -1, -iv), H, H + 3.5, PART.top);
+        greenRoof(subRect(f, -iu, iu, -iv, iv), 0);
+      } else if (form === "ell") {
+        const cut = -0.3 + r() * 0.6, back = -0.2 + r() * 0.5;
+        add(subRect(f, -1, cut, -1, 1), 0, H, body);
+        add(subRect(f, cut, 1, -1, back), 0, Math.max(6, H * (0.55 + r() * 0.35)), lowKind());
+      } else if (form === "terrace") {
+        const steps = 2 + Math.floor(r() * 2);
+        for (let i = 0; i < steps; i++) add(subRect(f, -1, 1, -1 + (i * 1.2) / steps, 1), i === 0 ? 0 : H * (i / steps), H * ((i + 1) / steps), i === 0 ? body : PART.top);
+      } else if (form === "retail") {
+        const shop = 4.5 + r() * 1.5;
+        add(subRect(f, -1, 1, -1, 1), 0, shop, PART.podium);
+        const iu = 0.92 + r() * 0.08, iv = 0.85 + r() * 0.1;
+        add(subRect(f, -iu, iu, -iv, iv), shop, H - (r() < 0.5 ? 3.5 : 0), body);
+        add(subRect(f, -iu * 0.85, iu * 0.85, -iv * 0.7, iv * 0.7), H - 3.5, H, PART.top);
+      } else if (form === "fiveOverOne") {
+        // the 2020s US standard: a concrete shop floor, then wood-frame flats round a courtyard
+        // deck, the street face broken into panels of different colours
+        const shop = 4.5;
+        add(subRect(f, -1, 1, -1, 1), 0, shop, PART.podium);
+        const du = Math.min(0.42, 12 / f.lu), dv = Math.min(0.42, 12 / f.lv);
+        const m = 3 + Math.floor(r() * 3);
+        const kinds = [PART.white, PART.dark, PART.wood, PART.body, PART.accent];
+        const k0 = Math.floor(r() * kinds.length);
+        for (let i = 0; i < m; i++) {
+          const u0 = -1 + (2 * i) / m, u1 = -1 + (2 * (i + 1)) / m;
+          add(subRect(f, u0, u1, -1, -1 + 2 * dv), shop, H - (i % 2 ? 0 : 1.2), kinds[(k0 + i) % kinds.length]);
+        }
+        add(subRect(f, -1, 1, 1 - 2 * dv, 1), shop, H, body);
+        add(subRect(f, -1, -1 + 2 * du, -1 + 2 * dv, 1 - 2 * dv), shop, H, kinds[(k0 + 2) % kinds.length]);
+        add(subRect(f, 1 - 2 * du, 1, -1 + 2 * dv, 1 - 2 * dv), shop, H, kinds[(k0 + 3) % kinds.length]);
+        greenRoof(subRect(f, -1 + 2 * du, 1 - 2 * du, -1 + 2 * dv, 1 - 2 * dv), shop);
+        const cu0 = r() < 0.5 ? -1 : 1 - 2 * du;
+        add(subRect(f, cu0, cu0 + 2 * du, -1, -1 + 2 * dv), H - 1, H + 3 + r() * 3, PART.glass); // corner feature
+      } else if (form === "ublock") {
+        // flats round a garden open to the street
+        const du = Math.min(0.4, 11 / f.lu), dv = Math.min(0.5, 12 / f.lv);
+        add(subRect(f, -1, -1 + 2 * du, -1, 1), 0, H, body);
+        add(subRect(f, 1 - 2 * du, 1, -1, 1), 0, H * (0.8 + r() * 0.2), body);
+        add(subRect(f, -1 + 2 * du, 1 - 2 * du, 1 - 2 * dv, 1), 0, H, lowKind());
+        greenRoof(subRect(f, -1 + 2 * du, 1 - 2 * du, -1, 1 - 2 * dv), 0);
+      } else if (form === "zigzag") {
+        // a sawtooth front: bays step in and out with alternating heights
+        const n = 3 + Math.floor(r() * 4);
+        const ka = anyOf(MODERN_KINDS), kb = anyOf(MODERN_KINDS);
+        for (let i = 0; i < n; i++) {
+          const u0 = -1 + (2 * i) / n, u1 = -1 + (2 * (i + 1)) / n;
+          add(subRect(f, u0, u1, i % 2 ? -0.75 : -1, i % 2 ? 1 : 0.85), 0, i % 2 ? H * (0.8 + r() * 0.1) : H, i % 2 ? kb : ka);
+        }
+      } else if (form === "corner") {
+        // a mid-rise with a taller glass corner
+        const hh = H * (0.8 + r() * 0.1);
+        add(subRect(f, -1, 1, -1, 1), 0, hh, body);
+        const cw = Math.min(0.5, 10 / f.lu), cd = Math.min(0.6, 10 / f.lv);
+        const side = r() < 0.5 ? -1 : 1;
+        add(side < 0 ? subRect(f, -1, -1 + 2 * cw, -1, -1 + 2 * cd) : subRect(f, 1 - 2 * cw, 1, -1, -1 + 2 * cd), 0, H + 3 + r() * 6, PART.glass);
+      } else if (form === "timber") {
+        // mass timber with a planted roof
+        add(subRect(f, -0.96, 0.96, -0.94, 0.94), 0, H, PART.wood);
+        greenRoof(subRect(f, -0.8, 0.8, -0.75, 0.75), H);
+        if (r() < 0.5) add(subRect(f, -0.96, 0.96, -0.94, -0.85), H, H + 1.1, PART.dark);
+      } else if (form === "gateway") {
+        // two blocks joined over a passage to the street behind
+        const gap = Math.min(0.3, 6 / f.lu);
+        add(subRect(f, -1, -gap, -1, 1), 0, H, body);
+        add(subRect(f, gap, 1, -1, 1), 0, H * (0.85 + r() * 0.15), body);
+        add(subRect(f, -gap, gap, -0.9, 0.9), Math.min(8, H * 0.45), H * 0.85, PART.glass);
+      } else if (form === "pavilion") {
+        // low glass hall under a thin overhanging roof
+        add(subRect(f, -0.82, 0.82, -0.78, 0.78), 0, H - 0.9, PART.glass);
+        add(subRect(f, -1, 1, -1, 1), H - 0.9, H, PART.white);
+        if (r() < 0.6) greenRoof(subRect(f, -0.7, 0.7, -0.6, 0.6), H);
+      } else if (form === "modular") {
+        // stacked boxes, each shifted, with roof terraces where they overhang
+        const n = 2 + Math.floor(r() * 3);
+        let b = 0;
+        for (let i = 0; i < n; i++) {
+          const t = H * ((i + 1) / n);
+          const hu = 0.65 + r() * 0.3, hv = 0.6 + r() * 0.35;
+          const cu = (r() - 0.5) * 2 * (1 - hu), cv = (r() - 0.5) * 2 * (1 - hv);
+          add(boxAt(f, cu, cv, hu, hv), b, t, i % 2 ? PART.white : body);
+          if (i < n - 1 && r() < 0.6) greenRoof(boxAt(f, cu, cv, hu * 0.9, hv * 0.9), t);
+          b = t;
+        }
+      } else if (form === "greenstep") {
+        // terraces planted all the way up
+        const steps = 3 + Math.floor(r() * 2);
+        for (let i = 0; i < steps; i++) {
+          const v0 = -1 + (i * 1.3) / steps;
+          const top = H * ((i + 1) / steps);
+          add(subRect(f, -1, 1, v0, 1), i ? H * (i / steps) : 0, top, i % 2 ? PART.white : body);
+          if (i < steps - 1) greenRoof(subRect(f, -1, 1, v0, v0 + 1.3 / steps), top);
+        }
+      } else if (form === "townhomes") {
+        // modern flat-roofed townhouses with roof decks
+        const n = Math.max(3, Math.min(8, Math.round((f.lu * 2) / 6.5)));
+        const kinds = [PART.white, PART.dark, PART.wood];
+        for (let i = 0; i < n; i++) {
+          const u0 = -1 + (2 * i) / n, u1 = -1 + (2 * (i + 1)) / n;
+          const hh = i % 2 ? H * 0.88 : H;
+          const front = -1 + (i % 3) * 0.05;
+          add(subRect(f, u0, u1, front, 0.6), 0, hh, kinds[(i + (seed & 1)) % 3]);
+          add(subRect(f, u0 + 0.15 / n, u1 - 0.15 / n, 0.25, 0.55), hh, hh + 2.6, PART.dark);
+        }
+      } else add(subRect(f, -1, 1, -1, 1), 0, H, body);
+      parts.form = form;
+      if (r() < 0.4 && form !== "townhomes" && form !== "pavilion") roofBox((r() - 0.5) * 0.8, (r() - 0.5) * 0.6, parts.length ? Math.max(...parts.map((p) => p.top)) : H, 0.15 + r() * 0.1);
+      return parts;
+    }
+
+    // towers on a podium that fills the lot
+    const hasPod = r() < 0.55;
+    const pod = hasPod ? Math.min(H * 0.18, 6 + r() * 10) : 0;
+    if (hasPod) {
+      add(subRect(f, -1, 1, -1, 1), 0, pod, PART.podium);
+      if (r() < 0.5) greenRoof(subRect(f, -0.95, 0.95, -0.92, 0.92), pod); // podium roof garden
+    }
+    const fill = hasPod ? 0.75 + r() * 0.2 : 0.9 + r() * 0.1;
+    // about a third of towers are broad: big floorplates that can fill most of the lot
+    const broad = r() < 0.32;
+    const sizeM = Math.min(f.lv * fill, broad ? 60 : 36); // tower half-depth in metres
+    const hu0 = Math.min(0.97, Math.min(f.lu * fill, broad ? 80 : 46, broad ? f.lu : sizeM * (1 + r() * 0.8)) / f.lu), hv0 = Math.min(0.97, sizeM / f.lv);
+    const cu = (r() - 0.5) * (1 - hu0), cv = (r() - 0.5) * (1 - hv0);
+    const HU = hu0 * f.lu, HV = hv0 * f.lv, R = Math.min(HU, HV); // the same in metres
+    // most towers are plain boxes in a few modern variants; the unusual shapes are rare
+    const form = pick([
+      ["glassbox", 14], ["slab", 8], ["point", 8], ["stepped", 6], ["crownbox", 6], ["banded", 6], ["finned", 5], ["twotone", 5], ["annex", 4], ["frame", 4],
+      ["recess", 4], ["shiftstack", 4], ["pinwheel", 2.5], ["stagger", 4], ["towerblock", 4], ["crossslab", 2.5], ["bundle3", 3], ["bundle4", 2.5],
+      ["midbreak", 3.5], ["carved", 3], ["penthouse", 4], ["flushstep", 4],
+      ["pyramidtop", 3], ["hiptop", 2.5], ["chiseltop", 2.5], ["lanterntop", 3], ["notchtop", 3], ["decolantern", H > 80 ? 2 : 0], ["flutecrown", H > 70 ? 2 : 0],
+      ["spikecrown", H > 90 ? 1 : 0], ["flarebase", H > 90 ? 1.2 : 0], ["kinked", H > 90 ? 1 : 0], ["twistmid", H > 100 ? 0.8 : 0], ["ovaldome", H > 70 ? 1.6 : 0],
+      ["domeround", H > 60 ? 1.5 : 0], ["domelantern", H > 80 ? 1.2 : 0], ["drumdome", H > 80 ? 1.2 : 0], ["eggtop", H > 80 ? 1.3 : 0], ["vault", 1.6], ["softdome", H > 60 ? 1.5 : 0],
+      ["twindome", f.lu > 30 && H > 80 ? 0.7 : 0],
+      ["widebox", broad ? 6 : 1], ["megaslab", f.lu > 40 ? (broad ? 5 : 1.5) : 0], ["atrium", broad && R > 22 ? 3 : 0], ["widepair", broad && f.lu > 40 ? 3 : 0], ["plinthslab", broad ? 3 : 0.5],
+      ["chamfer", 1.5], ["twin", f.lu > 28 ? 2 : 0], ["blade", 1.5], ["notched", 1.5], ["taper", 1.5], ["ell", 1.5],
+      ["deco", 0.8], ["round", 0.8], ["offset", 0.8], ["slot", 0.8], ["terraced", 0.8], ["sawtooth", 0.8], ["capsule", 0.8], ["skygarden", H > 90 ? 0.8 : 0],
+      ["twist", H > 90 ? 0.5 : 0], ["jenga", H > 70 ? 0.6 : 0], ["skybridge", f.lu > 30 && H > 80 ? 0.6 : 0], ["wedge", 0.5], ["ytower", H > 120 && R > 16 ? 0.4 : 0],
+      ["cross", R > 14 ? 0.5 : 0], ["bullet", H > 70 ? 1.2 : 0], ["cantilever", H > 70 ? 0.6 : 0], ["hex", 0.5], ["cluster", R > 12 ? 0.6 : 0],
+      ["hourglass", H > 80 ? 0.4 : 0], ["arch", H > 90 && f.lu > 24 ? 0.35 : 0], ["shard", H > 90 ? 0.4 : 0], ["diamond", 0.4], ["stackround", H > 60 ? 0.4 : 0], ["splay", H > 80 ? 0.4 : 0],
+    ]);
+    const top = H;
+    const crown = (rg, t, k = PART.dark) => add(rg, t, t + 1.2 + r() * 2.5, k);
+    if (form === "glassbox") {
+      add(boxAt(f, cu, cv, hu0, hv0), pod, top, PART.glass);
+      if (r() < 0.6) crown(boxAt(f, cu, cv, hu0 * 0.97, hv0 * 0.97), top);
+    } else if (form === "slab") {
+      const hu = Math.min(0.95, hu0 * 1.5), hv = hv0 * 0.55;
+      shaft(boxAt(f, 0, cv, hu, hv), pod, top, body);
+      roofBox(0, cv, top, 0.12);
+    } else if (form === "point") {
+      shaft(boxAt(f, cu, cv, hu0 * 0.8, hv0 * 0.8), pod, top, body);
+      roofBox(cu, cv, top, 0.18);
+    } else if (form === "deco") {
+      const set1 = top * (0.65 + r() * 0.15), s = 0.72;
+      shaft(boxAt(f, cu, cv, hu0, hv0), pod, set1, body);
+      const set2 = set1 + (top - set1) * 0.55;
+      add(boxAt(f, cu, cv, hu0 * s, hv0 * s), set1, set2, PART.top);
+      add(boxAt(f, cu, cv, hu0 * s * 0.7, hv0 * s * 0.7), set2, top, PART.top);
+      if (top > 160 && r() < 0.6) add(boxAt(f, cu, cv, 0.05, 0.05), top, top + 15 + r() * 25, PART.spire);
+    } else if (form === "taper") {
+      const n = 3 + Math.floor(r() * 3);
+      let b = pod;
+      for (let i = 0; i < n; i++) {
+        const s = 1 - (i / n) * 0.55, t = pod + (top - pod) * ((i + 1) / n);
+        add(boxAt(f, cu, cv, hu0 * s, hv0 * s), b, t, i === n - 1 ? PART.top : body);
+        b = t;
+      }
+    } else if (form === "round") {
+      add(polyM(f, cu, cv, ngonM(R * 0.97, 20)), pod, top, r() < 0.5 ? PART.glass : body);
+      add(polyM(f, cu, cv, ngonM(R * 0.68, 14)), top, top + 3, PART.top);
+    } else if (form === "chamfer") {
+      add(chamferAt(f, cu, cv, hu0, hv0, sizeM * 0.35), pod, top * 0.92, body);
+      add(chamferAt(f, cu, cv, hu0 * 0.8, hv0 * 0.8, sizeM * 0.28), top * 0.92, top, PART.top);
+    } else if (form === "twin" || form === "skybridge") {
+      const hu = Math.min(0.42, hu0 * 0.75), hv = hv0 * 0.8;
+      const t2 = top * (0.75 + r() * 0.2);
+      const k = form === "skybridge" ? PART.glass : body;
+      shaft(boxAt(f, -0.5, cv, hu, hv), pod, top, k);
+      shaft(boxAt(f, 0.5, cv, hu, hv), pod, t2, k);
+      if (form === "skybridge") {
+        // one or two bridges between the towers, the top one often a sky lounge
+        const nb = top > 180 && r() < 0.5 ? 2 : 1;
+        for (let i = 0; i < nb; i++) {
+          const bh = pod + (t2 - pod) * (nb === 2 ? [0.45, 0.85][i] : 0.65 + r() * 0.25);
+          add(subRect(f, -0.5 + hu * 0.9, 0.5 - hu * 0.9, cv - hv * 0.55, cv + hv * 0.55), bh, bh + 7 + r() * 5, PART.dark);
+        }
+      } else roofBox(-0.5, cv, top, 0.1);
+    } else if (form === "offset") {
+      const n = 3 + Math.floor(r() * 2);
+      let b = pod;
+      for (let i = 0; i < n; i++) {
+        const t = pod + (top - pod) * ((i + 1) / n);
+        const du = (r() - 0.5) * (1 - hu0) * 1.4, dv = (r() - 0.5) * (1 - hv0) * 1.4;
+        add(boxAt(f, clamp(cu + du, -1 + hu0 * 0.85, 1 - hu0 * 0.85), clamp(cv + dv, -1 + hv0 * 0.85, 1 - hv0 * 0.85), hu0 * 0.85, hv0 * 0.85), b, t, i % 2 ? PART.glass : body);
+        b = t;
+      }
+    } else if (form === "ell") {
+      add(boxAt(f, cu - hu0 * 0.35, cv, hu0 * 0.65, hv0), pod, top, body);
+      add(boxAt(f, cu + hu0 * 0.4, cv - hv0 * 0.4, hu0 * 0.6, hv0 * 0.6), pod, top * (0.55 + r() * 0.25), PART.glass);
+    } else if (form === "twist") {
+      // each floor plate turned a little more than the one below
+      const n = clamp(Math.round((top - pod) / 6), 12, 40);
+      const turn = (Math.PI / 2) * (0.4 + r() * 0.6) * (r() < 0.5 ? -1 : 1);
+      const a0 = r() * Math.PI;
+      const shape = r() < 0.5 ? rectM(R * 0.7, R * 0.7) : stadiumM(R * 0.74, R * 0.52, R * 0.3);
+      for (let i = 0; i < n; i++) {
+        const s = 1 - (i / n) * (r() < 0.5 ? 0 : 0.15);
+        add(polyM(f, cu, cv, shape.map(([x, y]) => [x * s, y * s]), a0 + (turn * i) / n), pod + ((top - pod) * i) / n, pod + ((top - pod) * (i + 1)) / n, PART.glass);
+      }
+    } else if (form === "jenga") {
+      // stacked boxes of a few floors each, every one shifted and resized
+      const n = clamp(Math.round((top - pod) / (12 + r() * 8)), 4, 30);
+      let b = pod;
+      for (let i = 0; i < n; i++) {
+        const t = pod + ((top - pod) * (i + 1)) / n;
+        const s = 0.78 + r() * 0.22 - (i / n) * 0.15;
+        const hu = hu0 * s, hv = hv0 * s;
+        const du = clamp(cu + (r() - 0.5) * (hu0 - hu) * 2.2, -1 + hu, 1 - hu), dv = clamp(cv + (r() - 0.5) * (hv0 - hv) * 2.2, -1 + hv, 1 - hv);
+        add(boxAt(f, du, dv, hu, hv), b, t, r() < 0.3 ? PART.white : PART.glass);
+        b = t;
+      }
+    } else if (form === "skygarden") {
+      // glass tower with open planted floors part way up
+      const voids = top > 200 ? [0.36, 0.7] : [0.5 + r() * 0.15];
+      let b = pod;
+      for (const fr of voids) {
+        const vb = pod + (top - pod) * fr, vt = vb + 7 + r() * 4;
+        add(boxAt(f, cu, cv, hu0, hv0), b, vb, PART.glass);
+        greenRoof(boxAt(f, cu, cv, hu0 * 0.98, hv0 * 0.98), vb);
+        add(boxAt(f, cu, cv, hu0 * 0.45, hv0 * 0.45), vb, vt, PART.core);
+        b = vt;
+      }
+      add(boxAt(f, cu, cv, hu0, hv0), b, top, PART.glass);
+      if (r() < 0.6) greenRoof(boxAt(f, cu, cv, hu0 * 0.85, hv0 * 0.85), top);
+    } else if (form === "wedge") {
+      // a triangle in plan whose top slopes down in steps
+      const sx = r() < 0.5 ? 1 : -1, sy = r() < 0.5 ? 1 : -1;
+      const A = [-HU * sx, -HV * sy], B = [HU * sx, -HV * sy], C = [-HU * sx, HV * sy];
+      const s1 = top * (0.65 + r() * 0.15);
+      add(polyM(f, cu, cv, [A, B, C]), pod, s1, body === PART.wood ? PART.glass : body);
+      const n = 5;
+      for (let i = 0; i < n; i++) {
+        const s = 1 - ((i + 1) / n) * 0.7;
+        const sc = (p) => [A[0] + (p[0] - A[0]) * s, A[1] + (p[1] - A[1]) * s];
+        add(polyM(f, cu, cv, [A, sc(B), sc(C)]), s1 + ((top - s1) * i) / n, s1 + ((top - s1) * (i + 1)) / n, PART.glass);
+      }
+    } else if (form === "ytower") {
+      // three wings round a core, each stepping back at a different height, like the supertalls
+      const L = R * 0.95, w = R * 0.24, a0 = r() * Math.PI;
+      const wing = [[0, -w], [L, -w], [L, w], [0, w]];
+      const order = [0, 1, 2].sort(() => r() - 0.5);
+      order.forEach((k, j) => {
+        const t1 = top * (0.5 + 0.12 * j), t2 = top * (0.62 + 0.13 * j);
+        add(polyM(f, cu, cv, wing, a0 + (k * Math.PI * 2) / 3), pod, t1, PART.glass);
+        add(polyM(f, cu, cv, wing.map(([x, y]) => [x * 0.6, y]), a0 + (k * Math.PI * 2) / 3), t1, t2, PART.glass);
+      });
+      add(polyM(f, cu, cv, ngonM(w * 1.3, 6, a0)), pod, top, PART.glass);
+      add(polyM(f, cu, cv, ngonM(w * 0.8, 6, a0)), top, top + 6, PART.top);
+      if (top > 250) add(polyM(f, cu, cv, ngonM(Math.max(1.2, w * 0.25), 6, a0)), top + 6, top + 6 + top * 0.12, PART.spire);
+    } else if (form === "cross") {
+      const k2 = r() < 0.5 ? PART.glass : body;
+      add(polyM(f, cu, cv, rectM(HU * 0.95, R * 0.38)), pod, top, PART.glass);
+      add(polyM(f, cu, cv, rectM(R * 0.38, HV * 0.95)), pod, top * (0.85 + r() * 0.15), k2);
+    } else if (form === "bullet") {
+      // round tower that curves in at the top
+      const rad = R * 0.92, n = 18, s1 = top * (0.62 + r() * 0.1);
+      add(polyM(f, cu, cv, ngonM(rad, 24)), pod, s1, PART.glass);
+      const steps = 7;
+      for (let i = 0; i < steps; i++) {
+        const t = (i + 1) / steps;
+        const rr = rad * Math.max(0.15, Math.sqrt(1 - t * t * 0.92));
+        add(polyM(f, cu, cv, ngonM(rr, n)), s1 + ((top - s1) * i) / steps, s1 + ((top - s1) * (i + 1)) / steps, PART.glass);
+      }
+    } else if (form === "blade") {
+      // thin slab with a crown that steps down along its length
+      const hu = Math.min(0.96, hu0 * 1.4), hv = hv0 * (0.38 + r() * 0.12);
+      const s1 = top * (0.82 + r() * 0.05);
+      add(boxAt(f, cu * 0.3, cv, hu, hv), pod, s1, r() < 0.5 ? PART.glass : body);
+      const n = 4, dir = r() < 0.5 ? 1 : -1;
+      for (let i = 0; i < n; i++) {
+        const u0 = -hu + (2 * hu * i) / n, u1 = -hu + (2 * hu * (i + 1)) / n;
+        const t = s1 + (top - s1) * (dir > 0 ? (i + 1) / n : (n - i) / n);
+        add(subRect(f, cu * 0.3 + u0, cu * 0.3 + u1, cv - hv, cv + hv), s1, t, PART.glass);
+      }
+    } else if (form === "cantilever") {
+      // narrow lower shaft with a wider block that overhangs it near the top
+      const tc = top * (0.5 + r() * 0.15);
+      const side = r() < 0.5 ? -1 : 1;
+      const lu = hu0 * 0.6;
+      add(boxAt(f, cu - side * (hu0 - lu), cv, lu, hv0 * 0.85), pod, tc, body);
+      add(boxAt(f, cu, cv, hu0, hv0), tc, top, PART.glass);
+      add(boxAt(f, cu, cv, hu0, hv0), tc - 1.5, tc, PART.dark);
+    } else if (form === "notched") {
+      // slender tower with notched corners and a dark mechanical crown
+      const n = R * 0.2, X = HU * 0.95, Y = HV * 0.95;
+      const pts = [[-X + n, -Y], [X - n, -Y], [X - n, -Y + n], [X, -Y + n], [X, Y - n], [X - n, Y - n], [X - n, Y], [-X + n, Y], [-X + n, Y - n], [-X, Y - n], [-X, -Y + n], [-X + n, -Y + n]];
+      const gaps = top > 220 ? [0.33, 0.66] : [];
+      let b = pod;
+      for (const g of gaps) {
+        const gb = pod + (top - pod) * g;
+        add(polyM(f, cu, cv, pts), b, gb, body);
+        add(polyM(f, cu, cv, pts.map(([x, y]) => [x * 0.8, y * 0.8])), gb, gb + 5, PART.dark);
+        b = gb + 5;
+      }
+      add(polyM(f, cu, cv, pts), b, top * 0.95, body);
+      add(polyM(f, cu, cv, pts.map(([x, y]) => [x * 0.97, y * 0.97])), top * 0.95, top, PART.dark);
+    } else if (form === "slot") {
+      // two halves split by a narrow vertical slot, joined at the crown
+      const g = Math.min(hu0 * 0.15, 2 / f.lu);
+      const ta = top * (0.9 + r() * 0.1), tb = top * (0.82 + r() * 0.1);
+      add(subRect(f, cu - hu0, cu - g, cv - hv0, cv + hv0), pod, ta, PART.glass);
+      add(subRect(f, cu + g, cu + hu0, cv - hv0, cv + hv0), pod, tb, r() < 0.5 ? PART.glass : body);
+      add(boxAt(f, cu, cv, hu0, hv0), Math.min(ta, tb) - 6, Math.min(ta, tb) - 2, PART.dark);
+    } else if (form === "hex") {
+      const sides = r() < 0.5 ? 6 : 8, a0 = r() * Math.PI;
+      add(polyM(f, cu, cv, ngonM(R * 0.98, sides, a0)), pod, top, PART.glass);
+      add(polyM(f, cu, cv, ngonM(R * 0.7, sides, a0)), top, top + 3 + r() * 3, PART.top);
+    } else if (form === "terraced") {
+      // steps back on one face every few floors, each terrace planted
+      const n = 4 + Math.floor(r() * 4);
+      const side = r() < 0.5 ? -1 : 1;
+      for (let i = 0; i < n; i++) {
+        const b = pod + ((top - pod) * i) / n, t = pod + ((top - pod) * (i + 1)) / n;
+        const cut = ((i / n) * hv0 * 1.1);
+        const v0 = side > 0 ? cv - hv0 + cut : cv - hv0, v1 = side > 0 ? cv + hv0 : cv + hv0 - cut;
+        add(subRect(f, cu - hu0, cu + hu0, v0, v1), b, t, i % 2 ? PART.white : body);
+        const nc = (((i + 1) / n) * hv0 * 1.1);
+        if (i < n - 1) greenRoof(side > 0 ? subRect(f, cu - hu0, cu + hu0, cv - hv0 + cut, cv - hv0 + nc) : subRect(f, cu - hu0, cu + hu0, cv + hv0 - nc, cv + hv0 - cut), t);
+      }
+    } else if (form === "cluster") {
+      // a "vertical village": a grid of towers of different heights fused together
+      const nu = 3, nv = 2 + (r() < 0.5 ? 1 : 0);
+      const tall = Math.floor(r() * nu * nv);
+      for (let i = 0; i < nu; i++)
+        for (let j = 0; j < nv; j++) {
+          const u0 = cu - hu0 + (2 * hu0 * i) / nu, u1 = cu - hu0 + (2 * hu0 * (i + 1)) / nu;
+          const v0 = cv - hv0 + (2 * hv0 * j) / nv, v1 = cv - hv0 + (2 * hv0 * (j + 1)) / nv;
+          const t = i * nv + j === tall ? top : top * (0.4 + r() * 0.5);
+          add(subRect(f, u0, u1, v0, v1), pod, t, (i + j) % 2 ? PART.glass : anyOf([PART.white, PART.dark, body]));
+        }
+    } else if (form === "sawtooth") {
+      // glass box whose crown rises in a series of steps
+      const s1 = top * 0.88;
+      add(boxAt(f, cu, cv, hu0, hv0), pod, s1, PART.glass);
+      const n = 3 + Math.floor(r() * 3), alongU = r() < 0.5;
+      for (let i = 0; i < n; i++) {
+        const t = s1 + ((top - s1) * (i + 1)) / n;
+        const a = -1 + (2 * i) / n, b = -1 + (2 * (i + 1)) / n;
+        add(alongU ? subRect(f, cu + a * hu0, cu + b * hu0, cv - hv0, cv + hv0) : subRect(f, cu - hu0, cu + hu0, cv + a * hv0, cv + b * hv0), s1, t, PART.glass);
+      }
+    } else if (form === "stepped") {
+      // a box with one or two shallow setbacks near the top
+      const s1 = top * (0.76 + r() * 0.1), s2 = s1 + (top - s1) * 0.5, k = r() < 0.6 ? PART.glass : body;
+      add(boxAt(f, cu, cv, hu0, hv0), pod, s1, k);
+      add(boxAt(f, cu, cv, hu0 * 0.86, hv0 * 0.86), s1, s2, k);
+      add(boxAt(f, cu, cv, hu0 * 0.72, hv0 * 0.72), s2, top, k);
+    } else if (form === "crownbox") {
+      // a box topped by screened plant floors, now and then a mast
+      const k = anyOf([PART.glass, PART.glass, body, PART.dark]);
+      add(boxAt(f, cu, cv, hu0, hv0), pod, top * 0.94, k);
+      add(boxAt(f, cu, cv, hu0 * 0.96, hv0 * 0.96), top * 0.94, top, PART.dark);
+      if (top > 150 && r() < 0.25) add(boxAt(f, cu, cv, Math.max(0.02, 1.2 / f.lu), Math.max(0.02, 1.2 / f.lv)), top, top * 1.08, PART.spire);
+    } else if (form === "banded") {
+      // glass floors with light spandrel bands, the common condo look
+      const rg = boxAt(f, cu, cv, hu0, hv0), kb = r() < 0.6 ? PART.white : PART.stone;
+      const step = Math.max(3.5 * (1 + Math.floor(r() * 2)), (top - pod) / 18);
+      let b = pod;
+      while (top - b > step) {
+        add(rg, b, b + step - 1, PART.glass);
+        add(rg, b + step - 1, b + step, kb);
+        b += step;
+      }
+      add(rg, b, top, PART.glass);
+    } else if (form === "finned") {
+      // Vancouver-style point tower: glass set back behind light corner piers and a thin roof
+      const cw = hu0 * 0.12, cd = hv0 * 0.12;
+      add(boxAt(f, cu, cv, hu0 * 0.93, hv0 * 0.93), pod, top - 0.8, PART.glass);
+      for (const [su, sv] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) add(boxAt(f, cu + su * (hu0 - cw), cv + sv * (hv0 - cd), cw, cd), pod, top - 0.8, PART.white);
+      add(boxAt(f, cu, cv, hu0, hv0), top - 0.8, top, PART.white);
+    } else if (form === "twotone") {
+      // a box in two materials, one part a little lower
+      const a = cu - hu0 + 2 * hu0 * (0.35 + r() * 0.25);
+      add(subRect(f, cu - hu0, a, cv - hv0, cv + hv0), pod, top, PART.glass);
+      add(subRect(f, a, cu + hu0, cv - hv0, cv + hv0), pod, top * (0.9 + r() * 0.1), anyOf([PART.white, PART.dark, PART.stone, body]));
+    } else if (form === "annex") {
+      // a box with a lower block beside it
+      const side = r() < 0.5 ? -1 : 1, mw = hu0 * 0.68;
+      add(boxAt(f, cu - side * (hu0 - mw), cv, mw, hv0), pod, top, r() < 0.6 ? PART.glass : body);
+      add(subRect(f, side > 0 ? cu + hu0 - 2 * (hu0 - mw) : cu - hu0, side > 0 ? cu + hu0 : cu - hu0 + 2 * (hu0 - mw), cv - hv0 * 0.9, cv + hv0 * 0.9), pod, Math.max(pod + 8, top * (0.2 + r() * 0.2)), anyOf([PART.white, PART.dark, body]));
+    } else if (form === "frame") {
+      // glass box inside a light frame with a rooftop ring
+      const cw = hu0 * 0.07, cd = hv0 * 0.07;
+      add(boxAt(f, cu, cv, hu0 * 0.95, hv0 * 0.95), pod, top - 3, PART.glass);
+      for (const [su, sv] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) add(boxAt(f, cu + su * (hu0 - cw), cv + sv * (hv0 - cd), cw, cd), pod, top, PART.white);
+      add(boxAt(f, cu, cv, hu0, hv0), top - 3, top, PART.white, [boxAt(f, cu, cv, hu0 * 0.86, hv0 * 0.86).reverse()]);
+    } else if (["pyramidtop", "hiptop", "chiseltop", "lanterntop", "notchtop", "decolantern", "flutecrown", "spikecrown"].includes(form)) {
+      // ordinary boxes for most of the way up; the interest is all in the top
+      const kb = form === "decolantern" || form === "flutecrown" ? anyOf([PART.stone, PART.stone, PART.white, PART.dark]) : r() < 0.6 ? PART.glass : body;
+      const B = (a, b = a) => boxAt(f, cu, cv, hu0 * a, hv0 * b);
+      const L = (a0, a1, b0, b1) => subRect(f, cu + a0 * hu0, cu + a1 * hu0, cv + b0 * hv0, cv + b1 * hv0);
+      const slice = (i, n, s1) => [s1 + ((top - s1) * i) / n, s1 + ((top - s1) * (i + 1)) / n];
+      if (form === "pyramidtop" || form === "hiptop" || form === "chiseltop") {
+        const s1 = top * (0.74 + r() * 0.1), n = 7, alongU = r() < 0.5, dir = r() < 0.5 ? 1 : -1;
+        add(B(1), pod, s1, kb);
+        for (let i = 0; i < n; i++) {
+          const s = 1 - ((i + 1) / n) * 0.78, [b, t] = slice(i, n, s1);
+          const rg = form === "pyramidtop" ? B(s) : form === "hiptop" ? (alongU ? B(1, s) : B(s, 1)) : dir > 0 ? L(-1, 1, -1, 1 - 1.75 * ((i + 1) / n)) : L(-1, 1, -1 + 1.75 * ((i + 1) / n), 1);
+          add(rg, b, t, i >= n - 2 ? PART.top : kb);
+        }
+      } else if (form === "lanterntop") {
+        // a dark band, then a glass lantern under a thin cap
+        const s1 = top * (0.82 + r() * 0.06), ls = 0.55 + r() * 0.2;
+        add(B(1), pod, s1, kb);
+        add(B(0.98), s1, s1 + 2.5, PART.dark);
+        add(B(ls), s1 + 2.5, top - 2.5, PART.glass);
+        add(B(ls + 0.06), top - 2.5, top, PART.white);
+      } else if (form === "notchtop") {
+        // corners cut deeper and deeper over the top floors
+        const s1 = top * (0.78 + r() * 0.06), n = 3, X = HU, Y = HV;
+        add(B(1), pod, s1, kb);
+        for (let i = 0; i < n; i++) {
+          const nn = R * (0.18 + 0.16 * i), [b, t] = slice(i, n, s1);
+          const sc = 1 - i * 0.08;
+          const pts = [[-X + nn, -Y], [X - nn, -Y], [X - nn, -Y + nn], [X, -Y + nn], [X, Y - nn], [X - nn, Y - nn], [X - nn, Y], [-X + nn, Y], [-X + nn, Y - nn], [-X, Y - nn], [-X, -Y + nn], [-X + nn, -Y + nn]].map(([x, y]) => [x * sc, y * sc]);
+          add(polyM(f, cu, cv, pts), b, t, i === n - 1 ? PART.top : kb);
+        }
+      } else if (form === "decolantern") {
+        // a stone shaft, a setback, then a narrow lantern with a pointed tip
+        const s1 = top * (0.66 + r() * 0.08), s2 = top * 0.86, s3 = top * 0.95;
+        add(B(1), pod, s1, kb);
+        add(B(0.72), s1, s2, kb);
+        add(B(0.46), s2, s3, PART.top);
+        add(B(0.22), s3, top, PART.accent);
+      } else if (form === "flutecrown") {
+        // a stone box whose crown is a ring of fins of different heights
+        const s1 = top * (0.84 + r() * 0.04), m = 4 + Math.floor(r() * 3);
+        add(B(1), pod, s1, kb);
+        add(B(0.84), s1, top * 0.97, kb);
+        const fu = 1 / m;
+        for (let i = 0; i < m; i++) {
+          const mid = 1 - Math.abs((i + 0.5) / m - 0.5) * 2; // tallest in the middle of each face
+          const t = s1 + (top - s1) * (0.45 + 0.55 * mid);
+          const a0 = -1 + 2 * i * fu, a1 = a0 + 2 * fu * 0.8;
+          add(L(a0, a1, -1, -0.86), s1, t, kb);
+          add(L(a0, a1, 0.86, 1), s1, t, kb);
+          add(L(-1, -0.86, a0, a1), s1, t, kb);
+          add(L(0.86, 1, a0, a1), s1, t, kb);
+        }
+      } else {
+        // pinnacles round the roof edge stepping to points, the tallest in the middle
+        const s1 = top * (0.82 + r() * 0.04), kk = anyOf([PART.glass, PART.dark, PART.glass]);
+        add(B(1), pod, s1, kk);
+        const pu = Math.min(0.14, 4.5 / f.lu), pv = Math.min(0.14, 4.5 / f.lv);
+        const spots = [];
+        const per = 2 + Math.floor(r() * 3);
+        for (const sv of [-1, 1]) for (let i = 0; i <= per; i++) spots.push([-1 + pu + (2 - 2 * pu) * (i / per), sv * (1 - pv), i === 0 || i === per ? 1 : 0.55]);
+        for (const su of [-1, 1]) for (let i = 1; i < per; i++) spots.push([su * (1 - pu), -1 + pv + (2 - 2 * pv) * (i / per), 0.55]);
+        const pin = (a, b, hgt, w) => {
+          const st = [1, 0.6, 0.3];
+          st.forEach((sc, j) => add(boxAt(f, cu + a * hu0, cv + b * hv0, pu * w * sc, pv * w * sc), s1 + hgt * (j / 3), s1 + hgt * ((j + 1) / 3), j === 2 ? PART.top : kk));
+        };
+        for (const [a, b, wt] of spots) pin(a, b, (top - s1) * wt, 1);
+        pin(0, 0, (top - s1) * 1.35, 2.2);
+      }
+    } else if (form === "flarebase") {
+      // wide at the street, narrowing over the lower floors, then a plain box
+      const s1 = pod + (top - pod) * (0.35 + r() * 0.1), n = 7, k = r() < 0.6 ? PART.glass : body;
+      for (let i = 0; i < n; i++) {
+        const s = 1 - (i / (n - 1)) * 0.3;
+        add(boxAt(f, cu, cv, hu0 * s, hv0 * s), pod + ((s1 - pod) * i) / n, pod + ((s1 - pod) * (i + 1)) / n, k);
+      }
+      add(boxAt(f, cu, cv, hu0 * 0.7, hv0 * 0.7), s1, top, PART.glass);
+    } else if (form === "kinked") {
+      // stacked segments, each turned and shifted a little
+      const n = 5 + Math.floor(r() * 3), amax = Math.min(0.12, (0.15 * Math.min(HU, HV)) / Math.max(HU, HV));
+      for (let i = 0; i < n; i++) {
+        const a = (i % 2 ? 1 : -1) * amax * (0.4 + r() * 0.6);
+        add(polyM(f, cu, cv, rectM(HU * 0.84, HV * 0.84), a), pod + ((top - pod) * i) / n, pod + ((top - pod) * (i + 1)) / n, i % 2 ? PART.glass : anyOf([PART.white, PART.glass, body]));
+      }
+    } else if (form === "twistmid") {
+      // a plain box that twists through its middle floors and straightens again
+      const a = 0.35, b = 0.75, n = 10, amp = Math.min(0.16, (0.18 * Math.min(HU, HV)) / Math.max(HU, HV)) * (r() < 0.5 ? 1 : -1);
+      const rect = rectM(HU * 0.8, HV * 0.8);
+      add(polyM(f, cu, cv, rect), pod, pod + (top - pod) * a, PART.glass);
+      for (let i = 0; i < n; i++) {
+        const t = (i + 0.5) / n;
+        add(polyM(f, cu, cv, rect, amp * Math.sin(Math.PI * t)), pod + (top - pod) * (a + ((b - a) * i) / n), pod + (top - pod) * (a + ((b - a) * (i + 1)) / n), PART.glass);
+      }
+      add(polyM(f, cu, cv, rect), pod + (top - pod) * b, top, PART.glass);
+    } else if (["domeround", "domelantern", "drumdome", "eggtop", "vault", "softdome", "twindome"].includes(form)) {
+      // domed tops: a plain shaft that rounds over at the top
+      const dome = (cu2, cv2, shape, s1, t, k, n = 7, low = 0.92) => {
+        for (let i = 0; i < n; i++) {
+          const q = (i + 1) / n, sc = Math.max(0.12, Math.sqrt(1 - q * q * low));
+          add(polyM(f, cu2, cv2, shape.map(([x, y]) => [x * sc, y * sc])), s1 + ((t - s1) * i) / n, s1 + ((t - s1) * (i + 1)) / n, k);
+        }
+      };
+      const k = r() < 0.7 ? PART.glass : body;
+      if (form === "domeround") {
+        // a cylinder under a low dome
+        const c = ngonM(R * 0.96, 24), s1 = top * (0.86 + r() * 0.04);
+        add(polyM(f, cu, cv, c), pod, s1, k);
+        dome(cu, cv, c, s1, top, PART.top, 5, 0.85);
+      } else if (form === "domelantern") {
+        // dome with a small lantern and spike on top
+        const c = r() < 0.5 ? ngonM(R * 0.96, 24) : stadiumM(HU * 0.95, HV * 0.95, R * 0.7, 5), s1 = top * 0.8, d = top * 0.93;
+        add(polyM(f, cu, cv, c), pod, s1, k);
+        dome(cu, cv, c, s1, d, PART.top, 6, 0.8);
+        add(polyM(f, cu, cv, ngonM(R * 0.16, 10)), d, top * 0.97, PART.glass);
+        add(polyM(f, cu, cv, ngonM(Math.max(0.8, R * 0.05), 6)), top * 0.97, top * 1.04, PART.spire);
+      } else if (form === "drumdome") {
+        // a box, then a round drum, then the dome
+        const s1 = top * (0.6 + r() * 0.08), s2 = top * 0.82, c = ngonM(R * 0.78, 24);
+        add(boxAt(f, cu, cv, hu0, hv0), pod, s1, r() < 0.5 ? PART.stone : k);
+        add(polyM(f, cu, cv, c), s1, s2, PART.glass);
+        dome(cu, cv, c, s2, top, PART.top, 6);
+      } else if (form === "eggtop") {
+        // an oval that starts rounding off low down, like an egg
+        const c = stadiumM(HU * 0.95, HV * 0.95, R * 0.9, 6), s1 = top * (0.5 + r() * 0.1);
+        add(polyM(f, cu, cv, c), pod, s1, PART.glass);
+        dome(cu, cv, c, s1, top, PART.glass, 10, 0.94);
+      } else if (form === "vault") {
+        // a box with a barrel-vaulted roof running one way
+        const s1 = top * (0.88 + r() * 0.04), n = 6, alongU = r() < 0.5;
+        add(boxAt(f, cu, cv, hu0, hv0), pod, s1, k);
+        for (let i = 0; i < n; i++) {
+          const q = (i + 1) / n, sc = Math.max(0.12, Math.sqrt(1 - q * q * 0.95));
+          add(alongU ? boxAt(f, cu, cv, hu0, hv0 * sc) : boxAt(f, cu, cv, hu0 * sc, hv0), s1 + ((top - s1) * i) / n, s1 + ((top - s1) * (i + 1)) / n, i >= n - 2 ? PART.top : k);
+        }
+      } else if (form === "softdome") {
+        // a rounded-corner box that domes over
+        const c = stadiumM(HU * 0.97, HV * 0.97, R * (0.3 + r() * 0.25), 4), s1 = top * (0.8 + r() * 0.06);
+        add(polyM(f, cu, cv, c), pod, s1, k);
+        dome(cu, cv, c, s1, top, PART.glass, 7);
+      } else {
+        // two domed cylinders side by side, one taller
+        const rr = Math.min(HV * 0.95, hu0 * f.lu * 0.42), c = ngonM(rr, 20), t2 = top * (0.75 + r() * 0.15);
+        const offU = (hu0 * f.lu - rr) / f.lu;
+        add(polyM(f, cu - offU, cv, c), pod, top * 0.82, PART.glass);
+        dome(cu - offU, cv, c, top * 0.82, top, PART.glass, 6);
+        add(polyM(f, cu + offU, cv, c), pod, t2 * 0.82, PART.glass);
+        dome(cu + offU, cv, c, t2 * 0.82, t2, PART.glass, 6);
+      }
+    } else if (form === "ovaldome") {
+      // an oval tower that rounds over into a dome
+      const shape = stadiumM(HU * 0.95, HV * 0.95, R * 0.6, 5), s1 = top * (0.7 + r() * 0.08), n = 7;
+      add(polyM(f, cu, cv, shape), pod, s1, PART.glass);
+      for (let i = 0; i < n; i++) {
+        const t = (i + 1) / n, sc = Math.max(0.15, Math.sqrt(1 - t * t * 0.92));
+        add(polyM(f, cu, cv, shape.map(([x, y]) => [x * sc, y * sc])), s1 + ((top - s1) * i) / n, s1 + ((top - s1) * (i + 1)) / n, PART.glass);
+      }
+    } else if (form === "recess") {
+      // a box with a deep vertical recess down one face
+      const k = r() < 0.6 ? PART.glass : body, w = hu0 * (0.12 + r() * 0.1), at = cu + (r() - 0.5) * hu0;
+      add(subRect(f, cu - hu0, at - w, cv - hv0, cv + hv0), pod, top, k);
+      add(subRect(f, at + w, cu + hu0, cv - hv0, cv + hv0), pod, top * (0.94 + r() * 0.06), k);
+      add(subRect(f, at - w, at + w, cv - hv0 * 0.5, cv + hv0), pod, top * 0.97, PART.dark);
+    } else if (form === "shiftstack") {
+      // two to four big boxes, each sliding the same way as they stack
+      const n = 2 + Math.floor(r() * 3), su = r() < 0.5 ? -1 : 1, sv = (r() - 0.5) * 0.6;
+      const hu = hu0 * (0.72 + r() * 0.1), hv = hv0 * 0.85, alt = anyOf([PART.white, PART.dark, body]);
+      let b = pod;
+      for (let i = 0; i < n; i++) {
+        const t = pod + ((top - pod) * (i + 1)) / n, x = (2 * i) / (n - 1) - 1;
+        add(boxAt(f, cu + su * (hu0 - hu) * x, cv + sv * (hv0 - hv) * x, hu, hv), b, t, i % 2 ? alt : PART.glass);
+        b = t;
+      }
+    } else if (form === "pinwheel") {
+      // four blocks turning round a core, each its own height
+      const L = (a0, a1, b0, b1) => subRect(f, cu + a0 * hu0, cu + a1 * hu0, cv + b0 * hv0, cv + b1 * hv0);
+      const hs = [1, 0.9, 0.82, 0.95].sort(() => r() - 0.5);
+      [[-1, 0.2, -1, -0.1], [0.1, 1, -1, 0.2], [-0.2, 1, 0.1, 1], [-1, -0.1, -0.2, 1]].forEach((q, i) => add(L(...q), pod, top * hs[i], i % 2 ? PART.glass : body));
+      add(L(-0.3, 0.3, -0.3, 0.3), pod, top * 0.8, PART.dark);
+    } else if (form === "stagger") {
+      // two overlapping bars, one pushed forward and lower
+      const L = (a0, a1, b0, b1) => subRect(f, cu + a0 * hu0, cu + a1 * hu0, cv + b0 * hv0, cv + b1 * hv0);
+      add(L(-1, 0.1, -1, 0.6), pod, top, PART.glass);
+      add(L(-0.1, 1, -0.6, 1), pod, top * (0.72 + r() * 0.18), anyOf([PART.white, PART.dark, body, PART.glass]));
+    } else if (form === "towerblock" || form === "plinthslab") {
+      // a slim box rising from a wide mid-rise block (or, plinthslab, a long slab on a big base)
+      const bt = pod + Math.max(12, top * (0.15 + r() * 0.15));
+      add(boxAt(f, cu, cv, hu0, hv0), pod, bt, anyOf([PART.white, PART.stone, body]));
+      if (form === "plinthslab") add(boxAt(f, cu, cv + (r() - 0.5) * hv0 * 0.5, hu0 * 0.92, hv0 * 0.4), bt, top, PART.glass);
+      else add(boxAt(f, cu + (r() - 0.5) * hu0 * 0.6, cv + (r() - 0.5) * hv0 * 0.4, hu0 * 0.6, hv0 * 0.7), bt, top, PART.glass);
+      if (r() < 0.5) greenRoof(boxAt(f, cu, cv, hu0 * 0.96, hv0 * 0.96), bt);
+    } else if (form === "crossslab") {
+      // a long slab with a second slab across it on top
+      const t1 = top * (0.5 + r() * 0.1);
+      add(subRect(f, cu - hu0, cu + hu0, cv - hv0 * 0.45, cv + hv0 * 0.45), pod, t1, body);
+      add(subRect(f, cu - hu0 * 0.45, cu + hu0 * 0.45, cv - hv0, cv + hv0), pod, top, PART.glass);
+    } else if (form === "bundle3" || form === "bundle4") {
+      // bundled boxes of different heights
+      const cells = form === "bundle3" ? [[-1, -1 / 3, -1, 1], [-1 / 3, 1 / 3, -1, 1], [1 / 3, 1, -1, 1]] : [[-1, 0, -1, 0], [0, 1, -1, 0], [-1, 0, 0, 1], [0, 1, 0, 1]];
+      const hs = (form === "bundle3" ? [1, 0.84, 0.68] : [1, 0.86, 0.72, 0.58]).sort(() => r() - 0.5);
+      cells.forEach((q, i) => add(subRect(f, cu + q[0] * hu0, cu + q[1] * hu0, cv + q[2] * hv0, cv + q[3] * hv0), pod, top * hs[i], i % 2 ? PART.glass : body));
+    } else if (form === "midbreak") {
+      // a box broken by recessed plant floors
+      const k = r() < 0.6 ? PART.glass : body, breaks = top > 180 ? [0.34, 0.67] : [0.5];
+      let b = pod;
+      for (const fr of breaks) {
+        const bb = pod + (top - pod) * fr;
+        add(boxAt(f, cu, cv, hu0, hv0), b, bb, k);
+        add(boxAt(f, cu, cv, hu0 * 0.9, hv0 * 0.9), bb, bb + 4.5, PART.dark);
+        b = bb + 4.5;
+      }
+      add(boxAt(f, cu, cv, hu0, hv0), b, top, k);
+    } else if (form === "carved") {
+      // a box with corners cut away as it nears the top
+      const L = (a0, a1, b0, b1) => subRect(f, cu + a0 * hu0, cu + a1 * hu0, cv + b0 * hv0, cv + b1 * hv0);
+      const s1 = top * (0.72 + r() * 0.1), s2 = s1 + (top - s1) * 0.5, k = r() < 0.6 ? PART.glass : body;
+      add(L(-1, 1, -1, 1), pod, s1, k);
+      add(L(-1, 0.4, -1, 1), s1, s2, k);
+      add(L(0.4, 1, -1, 0.3), s1, s2, k);
+      add(L(-1, 0.4, -1, 0.4), s2, top, k);
+    } else if (form === "penthouse") {
+      // a box with a smaller box set flush to one corner on top
+      const s1 = top * (0.88 + r() * 0.05), k = r() < 0.6 ? PART.glass : body;
+      add(boxAt(f, cu, cv, hu0, hv0), pod, s1, k);
+      const su = r() < 0.5 ? -1 : 1, sv = r() < 0.5 ? -1 : 1, pu = hu0 * (0.45 + r() * 0.2), pv = hv0 * (0.5 + r() * 0.2);
+      add(boxAt(f, cu + su * (hu0 - pu), cv + sv * (hv0 - pv), pu, pv), s1, top, anyOf([PART.dark, PART.white, PART.glass]));
+      if (r() < 0.5) greenRoof(boxAt(f, cu - su * (hu0 - pu) * 0.5, cv, hu0 * 0.4, hv0 * 0.8), s1);
+    } else if (form === "flushstep") {
+      // setbacks only at the back, so the street face rises sheer
+      const sv = r() < 0.5 ? -1 : 1, k = r() < 0.6 ? PART.glass : body;
+      const L = (b0, b1) => subRect(f, cu - hu0, cu + hu0, cv + Math.min(sv * b0, sv * b1) * hv0, cv + Math.max(sv * b0, sv * b1) * hv0);
+      const s1 = top * (0.55 + r() * 0.1), s2 = s1 + (top - s1) * (0.5 + r() * 0.2);
+      add(L(-1, 1), pod, s1, k);
+      add(L(-1, 0.4), s1, s2, k);
+      add(L(-1, -0.2), s2, top, k);
+    } else if (form === "widebox") {
+      // a big-floorplate office box filling the lot, with a dark crown
+      const k = anyOf([PART.glass, PART.glass, PART.dark, body, PART.stone]);
+      add(boxAt(f, cu, cv, hu0, hv0), pod, top * 0.96, k);
+      add(boxAt(f, cu, cv, hu0 * 0.97, hv0 * 0.97), top * 0.96, top, PART.dark);
+    } else if (form === "megaslab") {
+      // a long full-width slab whose ends step down
+      const hv = hv0 * (0.5 + r() * 0.25), k = r() < 0.6 ? PART.glass : body;
+      add(subRect(f, cu - hu0 * 0.6, cu + hu0 * 0.6, cv - hv, cv + hv), pod, top, k);
+      add(subRect(f, cu - hu0, cu - hu0 * 0.6, cv - hv, cv + hv), pod, top * (0.75 + r() * 0.15), k);
+      add(subRect(f, cu + hu0 * 0.6, cu + hu0, cv - hv, cv + hv), pod, top * (0.6 + r() * 0.2), k);
+    } else if (form === "atrium") {
+      // a wide block round a glass-roofed atrium
+      const outer = boxAt(f, cu, cv, hu0, hv0), inner = boxAt(f, cu, cv, hu0 * 0.45, hv0 * 0.45);
+      add(outer, pod, top, anyOf([PART.glass, body, PART.white]), [inner.slice().reverse()]);
+      add(inner, pod, top * 0.25, PART.glass);
+    } else if (form === "widepair") {
+      // two broad boxes side by side, one taller, joined low down
+      const g = Math.min(0.1, 4 / f.lu);
+      add(subRect(f, cu - hu0, cu - g, cv - hv0, cv + hv0), pod, top, PART.glass);
+      add(subRect(f, cu + g, cu + hu0, cv - hv0 * 0.85, cv + hv0 * 0.85), pod, top * (0.7 + r() * 0.2), anyOf([PART.white, PART.dark, body]));
+      add(boxAt(f, cu, cv, hu0, hv0 * 0.6), pod, pod + Math.max(10, top * 0.12), PART.dark);
+    } else if (form === "hourglass") {
+      // narrows to a waist halfway up, then widens again
+      const n = 9;
+      for (let i = 0; i < n; i++) {
+        const t = (i + 0.5) / n, s = 0.7 + 0.3 * Math.abs(2 * t - 1);
+        add(boxAt(f, cu, cv, hu0 * s, hv0 * s), pod + ((top - pod) * i) / n, pod + ((top - pod) * (i + 1)) / n, PART.glass);
+      }
+    } else if (form === "arch") {
+      // two legs joined by a block across the top
+      const t1 = top * (0.72 + r() * 0.1);
+      add(subRect(f, cu - hu0, cu - hu0 * 0.3, cv - hv0, cv + hv0), pod, t1, PART.glass);
+      add(subRect(f, cu + hu0 * 0.3, cu + hu0, cv - hv0, cv + hv0), pod, t1, PART.glass);
+      add(boxAt(f, cu, cv, hu0, hv0), t1, top, PART.dark);
+    } else if (form === "shard") {
+      // facets that lean in as it rises to a sharp top
+      const sides = 5 + Math.floor(r() * 3), a0 = r() * Math.PI, n = 9;
+      let dx = 0, dy = 0;
+      for (let i = 0; i < n; i++) {
+        const s = 1 - (i / n) * 0.85;
+        dx = clamp(dx + (r() - 0.5) * R * 0.08, -R * (1 - s) * 0.5, R * (1 - s) * 0.5);
+        dy = clamp(dy + (r() - 0.5) * R * 0.08, -R * (1 - s) * 0.5, R * (1 - s) * 0.5);
+        add(polyM(f, cu, cv, ngonM(R * 0.95 * s, sides, a0).map(([x, y]) => [x + dx, y + dy])), pod + ((top - pod) * i) / n, pod + ((top - pod) * (i + 1)) / n, PART.glass);
+      }
+    } else if (form === "diamond") {
+      // a square turned 45 degrees to the street, stepping in at the top
+      const shape = rectM(R * 0.69, R * 0.69), a = Math.PI / 4;
+      const s1 = top * 0.85;
+      add(polyM(f, cu, cv, shape, a), pod, s1, r() < 0.6 ? PART.glass : body);
+      add(polyM(f, cu, cv, shape.map(([x, y]) => [x * 0.8, y * 0.8]), a), s1, s1 + (top - s1) * 0.6, PART.glass);
+      add(polyM(f, cu, cv, shape.map(([x, y]) => [x * 0.55, y * 0.55]), a), s1 + (top - s1) * 0.6, top, PART.top);
+    } else if (form === "stackround") {
+      // drums of alternating width
+      const n = 3 + Math.floor(r() * 3);
+      for (let i = 0; i < n; i++) add(polyM(f, cu, cv, ngonM(R * (i % 2 ? 0.78 : 0.96), 20)), pod + ((top - pod) * i) / n, pod + ((top - pod) * (i + 1)) / n, i % 2 ? PART.dark : PART.glass);
+    } else if (form === "splay") {
+      // narrow at the base, widening floor by floor
+      const n = 8;
+      for (let i = 0; i < n; i++) {
+        const s = 0.7 + (0.3 * i) / (n - 1);
+        add(boxAt(f, cu, cv, hu0 * s, hv0 * s), pod + ((top - pod) * i) / n, pod + ((top - pod) * (i + 1)) / n, PART.glass);
+      }
+    } else {
+      // rounded-rectangle tower that slims as it rises, with an open crown
+      const n = 4;
+      let b = pod;
+      const crownAt = top * 0.93;
+      for (let i = 0; i < n; i++) {
+        const s = 1 - (i / n) * 0.18, t = pod + ((crownAt - pod) * (i + 1)) / n;
+        add(polyM(f, cu, cv, stadiumM(HU * s, HV * s, R * 0.45)), b, t, PART.glass);
+        b = t;
+      }
+      const s = 1 - 0.18 * ((n - 1) / n);
+      const outer = polyM(f, cu, cv, stadiumM(HU * s, HV * s, R * 0.45));
+      const hole = polyM(f, cu, cv, stadiumM(HU * s * 0.85, HV * s * 0.85, R * 0.38)).reverse();
+      add(outer, crownAt, top, PART.top, [hole]);
+    }
+    parts.form = form;
+    return parts;
+  }
+  // A tower under construction: the finished floors in concrete, plus a tower crane.
+  function constructionMassing(ring, H, cur) {
+    const out = [];
+    for (const p of towerMassing(ring, H)) {
+      if (p.base >= cur || p.k === PART.spire || p.k === PART.roof || p.k === PART.green) continue;
+      out.push({ ring: p.ring, holes: p.holes, base: p.base, top: Math.min(p.top, cur), k: PART.core });
+    }
+    if (H < 20) return out;
+    const f = ringFrame(ring);
+    const r0 = (hashRing(ring) % 1000) / 1000;
+    const mastTop = Math.min(H, cur) + 12;
+    const mu = 0.55 - r0 * 0.3, mv = -0.5 + r0 * 0.4;
+    out.push({ ring: boxAt(f, mu, mv, 1.2 / f.lu, 1.2 / f.lv), base: 0, top: mastTop, k: PART.crane });
+    const jib = 40 / f.lu, w = 0.6 / f.lv;
+    out.push({ ring: r0 < 0.5 ? subRect(f, mu - jib * 0.3, mu + jib, mv - w, mv + w) : subRect(f, mu - 0.6 / f.lu, mu + 0.6 / f.lu, mv - (40 / f.lv) * 0.3, mv + 40 / f.lv), base: mastTop - 1.6, top: mastTop, k: PART.jib });
+    return out;
+  }
+  const BUILDING_STYLES = {
+    blend: { label: "Blend in", colors: ["#2a4670", "#33547f", "#4a6d99", "#3c6091", "#26405f", "#8fb3e0", "#7f8a99", "#f2b705", "#f2b705", "#3b6ba6", "#4a5c7e", "#22395c", "#2f5a4f", "#5a5466", "#6d8cba", "#1d3150"] },
+    highlight: { label: "Highlight", colors: ["#7c6bc4", "#9b8ae0", "#c4b8f5", "#a996eb", "#6d5fb0", "#e4dcff", "#a8a29e", "#f2b705", "#f2b705", "#b5a6f2", "#8c80b8", "#6a5aa8", "#86c49a", "#c9a27e", "#f4f0ff", "#574a9e"] },
+  };
+  function buildingColorExpr() {
+    const st = BUILDING_STYLES[state.settings.buildingStyle] || BUILDING_STYLES.blend;
+    const expr = ["match", ["get", "k"]];
+    st.colors.forEach((c, i) => expr.push(i, c));
+    expr.push(st.colors[1]);
+    return expr;
+  }
+  // Streets you draw and protected areas belong to the city (L.userStreets, L.protected: {pts, t}),
+  // drawn anywhere, before or after a zone exists. Each zone uses the ones that touch it.
+  let cityVer = 0; // bumped whenever either list changes
+  const touchCache = new Map();
+  function lineTouches(l, poly) {
+    const pb = ringBox(poly);
+    const lb = ringBox(l);
+    if (lb[2] < pb[0] || pb[2] < lb[0] || lb[3] < pb[1] || pb[3] < lb[1]) return false;
+    for (let i = 1; i < l.length; i++) {
+      const a = l[i - 1], b = l[i];
+      const n = Math.max(1, Math.ceil(distM(a, b) / 10));
+      for (let k = 0; k <= n; k++) if (pointInPolygon([a[0] + ((b[0] - a[0]) * k) / n, a[1] + ((b[1] - a[1]) * k) / n], poly)) return true;
+    }
+    return l.length === 1 && pointInPolygon(l[0], poly);
+  }
+  function cityList(name) {
+    const L = state.ledger;
+    return (L && L[name]) || [];
+  }
+  function touching(z, name) {
+    const key = z.id + ":" + name;
+    const hit = touchCache.get(key);
+    const sig = cityVer + ":" + z.polygon.length + ":" + z.polygon[0][0];
+    if (hit && hit.sig === sig) return hit.list;
+    const list = cityList(name)
+      .map((x) => x.pts)
+      .filter((pts) => (name === "protected" ? ringsOverlap(pts, z.polygon) : lineTouches(pts, z.polygon)));
+    touchCache.set(key, { sig, list });
+    return list;
+  }
+  const zoneUserStreets = (z) => touching(z, "userStreets");
+  const zoneProtected = (z) => touching(z, "protected");
+  function cityChanged() {
+    cityVer++;
+    touchCache.clear();
+    weightCache.clear();
+  }
+  // saves made before 1.0 kept these on each zone: move them to the city once
+  function migrateCityLists(L) {
+    L.userStreets = L.userStreets || [];
+    L.protected = L.protected || [];
+    const seen = new Set(L.userStreets.concat(L.protected).map((x) => JSON.stringify(x.pts)));
+    for (const z of Object.values(L.zones)) {
+      for (const [field, name] of [["userStreets", "userStreets"], ["protected", "protected"]]) {
+        for (const pts of z[field] || []) {
+          const k = JSON.stringify(pts);
+          if (pts && pts.length >= (name === "protected" ? 3 : 2) && !seen.has(k)) {
+            seen.add(k);
+            L[name].push({ pts, t: z.createdT || 0 });
+          }
+        }
+        delete z[field];
+      }
+    }
+    cityChanged();
+  }
+
+  // Protected areas (parks, historic blocks): kept as they are. No new lots or
+  // generated streets go there, the zone adds no bubbles there and its growth skips bubbles inside.
+  function inProtected(z, q) {
+    for (const a of zoneProtected(z)) if (pointInPolygon(q, a)) return true;
+    return false;
+  }
+  function lotTouchesProtected(z, ring) {
+    const P = zoneProtected(z);
+    if (!P.length) return false;
+    const rb = ringBox(ring);
+    return P.some((a) => ringsOverlap(ring, a, rb, ringBox(a)));
+  }
+  function clipLines(z, lines) {
+    // drop the pieces of each line that run through a protected area (checked every ~10 m)
+    if (!zoneProtected(z).length) return lines;
+    const out = [];
+    for (const l of lines || []) {
+      const pts = [l[0]];
+      for (let i = 1; i < l.length; i++) {
+        const a = l[i - 1], b = l[i];
+        const n = Math.max(1, Math.ceil(distM(a, b) / 10));
+        for (let k = 1; k <= n; k++) pts.push(k === n ? b : [a[0] + ((b[0] - a[0]) * k) / n, a[1] + ((b[1] - a[1]) * k) / n]);
+      }
+      let run = [];
+      for (const q of pts) {
+        if (inProtected(z, q)) {
+          if (run.length >= 2) out.push(run);
+          run = [];
+        } else run.push(q);
+      }
+      if (run.length >= 2) out.push(run);
+    }
+    return out.map(simplifyLine);
+  }
+  function simplifyLine(l) {
+    // the clip adds a point every 10 m; keep only the ones where the line turns
+    if (l.length <= 2) return l;
+    const out = [l[0]];
+    for (let i = 1; i < l.length - 1; i++) {
+      const a = out[out.length - 1], b = l[i], c = l[i + 1];
+      const cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+      if (Math.abs(cross) > 1e-12) out.push(b);
+    }
+    out.push(l[l.length - 1]);
+    return out;
+  }
+  function protectedFrac(z, areas) {
+    // share of the zone's effective (station-weighted) land inside the given areas
+    if (!areas || !areas.length) return 0;
+    const bb = ringBox(z.polygon);
+    const N = 48;
+    let all = 0, cut = 0;
+    for (let i = 0; i < N; i++)
+      for (let j = 0; j < N; j++) {
+        const q = [bb[0] + ((i + 0.5) * (bb[2] - bb[0])) / N, bb[1] + ((j + 0.5) * (bb[3] - bb[1])) / N];
+        if (!pointInPolygon(q, z.polygon)) continue;
+        const tr = tierOf(stationDist(z, q));
+        const w = tr < 0 ? 0 : TIERS[tr].weight;
+        all += w;
+        if (areas.some((a) => pointInPolygon(q, a))) cut += w;
+      }
+    return all > 0 ? cut / all : 0;
+  }
+  function zoneFootprints(z) {
+    if (!z.towers) {
+      const placed = placeTowers(z);
+      if (zoneProtected(z).length) z.streets = clipLines(z, z.streets);
+      z.towers = redevelopOrder(z, placed.filter((t) => !lotTouchesProtected(z, t.ring)));
+      covered.delete(z.id);
+      scheduleScan(300);
+    }
+    return z.towers;
+  }
+
+  // Merged Districts redevelop gradually. The buildings that stood in the old zones stay (z.legacy);
+  // the District's own lots go up on open land first, and an old building comes down only when a
+  // new lot over it breaks ground. New lots count growth since the merge (z.legacyFrom).
+  function ringBox(r) {
+    let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+    for (const q of r) { a = Math.min(a, q[0]); c = Math.max(c, q[0]); b = Math.min(b, q[1]); d = Math.max(d, q[1]); }
+    return [a, b, c, d];
+  }
+  function ringsOverlap(A, B, ba, bb) {
+    ba = ba || ringBox(A); bb = bb || ringBox(B);
+    if (ba[2] < bb[0] || bb[2] < ba[0] || ba[3] < bb[1] || bb[3] < ba[1]) return false;
+    const mid = (r) => { let x = 0, y = 0; for (const q of r) { x += q[0]; y += q[1]; } return [x / r.length, y / r.length]; };
+    return A.some((q) => pointInPolygon(q, B)) || B.some((q) => pointInPolygon(q, A)) || pointInPolygon(mid(A), B) || pointInPolygon(mid(B), A);
+  }
+  function legacyHits(z, towers) {
+    // for each old building, the index of the first new lot over it (Infinity: none, it stays)
+    const lb = (z.legacy || []).map((o) => ringBox(o.ring));
+    const tb = towers.map((t) => ringBox(t.ring));
+    return (z.legacy || []).map((o, j) => {
+      for (let i = 0; i < towers.length; i++) if (ringsOverlap(o.ring, towers[i].ring, lb[j], tb[i])) return i;
+      return Infinity;
+    });
+  }
+  function redevelopOrder(z, towers) {
+    if (!z.legacy || !z.legacy.length) return towers;
+    const lb = z.legacy.map((o) => ringBox(o.ring));
+    const busy = towers.map((t) => { const b = ringBox(t.ring); return z.legacy.some((o, j) => ringsOverlap(t.ring, o.ring, b, lb[j])); });
+    const open = towers.filter((t, i) => !busy[i]), redo = towers.filter((t, i) => busy[i]);
+    return open.concat(redo);
+  }
+  function newLotFrac(z, t) {
+    // share of the zone's own lots that are under way: 0..1
+    if (!z.capacity) return 1;
+    const from = z.legacy && z.legacy.length ? z.legacyFrom || 0 : 0;
+    if (z.capacity <= from) return 1;
+    return clamp((zoneBuiltNow(z, t) - from) / (z.capacity - from), 0, 1);
+  }
+  function lotStage(p, i, n) {
+    return clamp((p - (i / Math.max(1, n)) * 0.85) / 0.15, 0, 1);
+  }
+  const legacyHitCache = new WeakMap(); // keyed by the zone's lot list, so a new layout recomputes it (never saved)
+  function standingLegacy(z, t) {
+    if (!z.legacy || !z.legacy.length) return [];
+    const towers = zoneFootprints(z);
+    let hit = legacyHitCache.get(towers);
+    if (!hit || hit.length !== z.legacy.length) legacyHitCache.set(towers, (hit = legacyHits(z, towers)));
+    const p = newLotFrac(z, t), n = towers.length;
+    return z.legacy.filter((o, j) => hit[j] === Infinity || lotStage(p, hit[j], n) <= 0);
+  }
+  function standingBuildings(z, t) {
+    // finished buildings now on the ground: kept old ones plus the zone's own completed lots
+    const out = standingLegacy(z, t).map((o) => ({ ring: o.ring, height: o.height }));
+    const towers = zoneFootprints(z), p = newLotFrac(z, t);
+    towers.forEach((fp, i) => { if (lotStage(p, i, towers.length) >= 1) out.push({ ring: fp.ring, height: fp.height }); });
+    return out;
+  }
+
+  // ---------------------------------------------------------------- ledger
+  function newLedger(sid) {
+    return { v: 3, sessionId: sid, sites: {}, zones: {}, batches: [], lastCycleT: nowT(), zonePool: 0, otherPool: 0, createdAt: Date.now() };
+  }
+
+  function activeZone(L, zid) {
+    let z = L.zones[zid];
+    for (let k = 0; z && z.mergedInto && k < 20; k++) z = L.zones[z.mergedInto];
+    return z;
+  }
+  const liveZones = (L) => Object.values(L.zones).filter((z) => !z.mergedInto);
+  function recomputeTotals(L) {
+    for (const s of Object.values(L.sites)) {
+      s.residents = 0;
+      s.jobs = 0;
+    }
+    for (const z of Object.values(L.zones)) {
+      z.occR = 0;
+      z.occJ = 0;
+    }
+    L.cityAdded = 0;
+    L.moved = 0;
+    L.todAdded = 0; // people TOD brought to the city (new arrivals for zones, not relocations)
+    for (const b of L.batches) {
+      for (const e of b.pops) {
+        const [home, job, size, zid, kind] = e;
+        if (zid) L.todAdded += size;
+        if (zid) {
+          const z = activeZone(L, zid);
+          if (z) {
+            if (kind === "j") z.occJ += size;
+            else z.occR += size;
+          }
+          continue;
+        }
+        const hs = L.sites[siteIdOf(home)];
+        const js = L.sites[siteIdOf(job)];
+        if (hs) hs.residents += size;
+        if (js) js.jobs += size;
+        if (!hs && !js) L.cityAdded += size;
+      }
+      for (const m of b.moves || []) {
+        const [, end, , size, zid] = m;
+        L.moved += size;
+        const z = activeZone(L, zid);
+        if (!z) continue;
+        if (end === "j") z.occJ += size;
+        else z.occR += size;
+      }
+    }
+  }
+
+  let saveChain = Promise.resolve();
+  // Routine growth saves are batched: at fast game speeds a day passes every few seconds, and each
+  // save rewrites the mod's whole storage file. Player actions still save straight away.
+  let saveTimer = null;
+  function saveLedgerSoon() {
+    if (!saveTimer) saveTimer = setTimeout(() => {
+      saveTimer = null;
+      saveLedger();
+    }, 4000);
+  }
+  function saveLedger() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    const L = state.ledger;
+    if (!L) return saveChain;
+    L.updatedAt = Date.now();
+    const snapshot = JSON.parse(JSON.stringify(L));
+    saveChain = saveChain
+      .then(async () => {
+        await store.set(LEDGER_PREFIX + snapshot.sessionId, snapshot);
+        const idx = (await store.get(LEDGER_INDEX_KEY, {})) || {};
+        idx[snapshot.sessionId] = snapshot.updatedAt;
+        const ids = Object.keys(idx).sort((a, b) => idx[b] - idx[a]);
+        for (const old of ids.slice(MAX_LEDGERS)) {
+          delete idx[old];
+          await store.delete(LEDGER_PREFIX + old);
+        }
+        await store.set(LEDGER_INDEX_KEY, idx);
+      })
+      .catch((e) => console.warn(TAG + " could not save TOD ledger", e));
+    return saveChain;
+  }
+
+  function markerId() {
+    return MARKER_PREFIX + String(state.sessionId || "x").replace(/[^A-Za-z0-9]/g, "").slice(0, 12);
+  }
+  function ensureMarker(demand) {
+    const id = markerId();
+    if (demand && demand.points.has(id)) return;
+    const st = allStations()[0];
+    const first = demand && demand.points.size ? demand.points.values().next().value : null;
+    const loc = st ? st.coords : first ? first.location : null;
+    if (!loc) return;
+    demandApi.addDemandPoint({ id, location: [loc[0], loc[1]] });
+  }
+
+  // What this session has applied to the game's demand, so it can be taken back out
+  // (the ledger itself is replayed on every load, so this covers everything that is live).
+  const applied = { popIds: [], moves: new Map() }; // moves: "popId|end" -> the point it came from
+  function trackMoves(moves, popsMap) {
+    for (const m of moves) {
+      const key = m.id + "|" + (m.jobId ? "j" : "r");
+      if (applied.moves.has(key)) continue;
+      const pop = popsMap && popsMap.get(m.id);
+      if (pop) applied.moves.set(key, m.jobId ? pop.jobId : pop.residenceId);
+    }
+  }
+  // Re-adds recorded changes to a freshly loaded demand set.
+  function replayLedger(L, demand) {
+    applied.popIds = [];
+    applied.moves = new Map();
+    const points = demand.points;
+    const created = new Set();
+    const addPoint = (pid, location) => {
+      if (created.has(pid) || points.has(pid)) return true;
+      const res = demandApi.addDemandPoint({ id: pid, location });
+      if (res && res.success) {
+        created.add(pid);
+        return true;
+      }
+      if (isBlocked(res)) state.blocked = true;
+      else console.warn(TAG + " replay: could not add point " + pid, res && res.error);
+      return false;
+    };
+    const wantedSites = new Set();
+    for (const b of L.batches)
+      for (const e of b.pops) {
+        if (siteIdOf(e[0])) wantedSites.add(e[0]);
+        if (siteIdOf(e[1])) wantedSites.add(e[1]);
+      }
+    for (const pid of wantedSites) {
+      const site = L.sites[siteIdOf(pid)];
+      if (site && !addPoint(pid, site.location) && state.blocked) return { pops: 0, moves: 0 };
+    }
+    for (const z of Object.values(L.zones))
+      for (const x of z.extraPoints || []) if (!addPoint(x.id, x.location) && state.blocked) return { pops: 0, moves: 0 };
+
+    const exists = (id) => created.has(id) || points.has(id);
+    const pops = [];
+    const moves = [];
+    let skipped = 0;
+    for (const b of L.batches) {
+      for (const [home, job, size] of b.pops) {
+        if (exists(home) && exists(job)) pops.push({ residenceId: home, jobId: job, size });
+        else skipped++;
+      }
+      for (const [popId, end, pid] of b.moves || []) {
+        if (demand.popsMap.has(popId) && exists(pid)) moves.push(end === "j" ? { id: popId, jobId: pid } : { id: popId, residenceId: pid });
+        else skipped++;
+      }
+    }
+    for (let i = 0; i < pops.length; i += 20000) {
+      const res = demandApi.addPops(pops.slice(i, i + 20000));
+      if (!res || !res.success) {
+        if (isBlocked(res)) state.blocked = true;
+        console.warn(TAG + " replay: addPops failed", res && res.error);
+        break;
+      }
+      if (res.popIds) applied.popIds.push(...res.popIds);
+    }
+    if (moves.length) {
+      trackMoves(moves, demand.popsMap);
+      const res = demandApi.updatePops(moves);
+      if (!res || !res.success) console.warn(TAG + " replay: updatePops failed", res && res.error);
+    }
+    if (skipped) console.warn(TAG + " replay: skipped " + skipped + " entries whose points or groups no longer exist");
+    return { pops: pops.length, moves: moves.length };
+  }
+
+  async function loadSession(reason) {
+    if (saveTimer && state.ledger) saveLedger(); // finish writing the game we're leaving
+    const sid = safe(() => api.gameState.getGameSessionId(), null);
+    if (!sid) return;
+    const gen = ++loadGen;
+    state.ready = false;
+    state.blocked = false;
+    state.sessionId = sid;
+    let L = null;
+    try {
+      L = await store.get(LEDGER_PREFIX + sid, null);
+    } catch (e) {
+      console.warn(TAG + " could not read ledger", e);
+    }
+    if (gen !== loadGen || safe(() => api.gameState.getGameSessionId(), null) !== sid) return;
+
+    const t = nowT();
+    let fresh = false;
+    if (!L || !L.sites || !Array.isArray(L.batches) || ![1, 2, 3].includes(L.v) || (L.v === 1 && L.batches.length === 0)) {
+      L = newLedger(sid);
+      fresh = true;
+    }
+    L.v = 3;
+    L.zones = L.zones || {};
+    // growth not yet placed: zones' share and everyone else's (replaces cityCarry)
+    L.zonePool = L.zonePool || 0;
+    L.otherPool = (L.otherPool || 0) + (L.cityCarry || 0);
+    delete L.cityCarry;
+
+    // Drop anything recorded after this save's time (an abandoned future of the same playthrough).
+    const before = L.batches.length;
+    L.batches = L.batches.filter((b) => b.t <= t + 1);
+    for (const id of Object.keys(L.sites)) if (L.sites[id].openedT > t + 1) delete L.sites[id];
+    // undo merges made after this save (latest first), then drop zones created after it
+    for (let again = true; again; ) {
+      again = false;
+      for (const z of Object.values(L.zones)) {
+        if (!z.premerge || z.premerge.t <= t + 1) continue;
+        const pm = z.premerge;
+        for (const k of Object.keys(z)) delete z[k];
+        Object.assign(z, pm.snapshot);
+        for (const id of pm.members) if (L.zones[id]) {
+          delete L.zones[id].mergedInto;
+          delete L.zones[id].mergedT;
+        }
+        again = true;
+      }
+    }
+    for (const id of Object.keys(L.zones)) if (L.zones[id].createdT > t + 1) delete L.zones[id];
+    for (const z of Object.values(L.zones))
+      if (z.extraPoints && z.extraPoints.some((x) => x.t > t + 1)) {
+        z.extraPoints = z.extraPoints.filter((x) => !(x.t > t + 1));
+        z.gapFill = 0; // look again later
+      }
+    for (const z of Object.values(L.zones)) if (z.mergedInto && !L.zones[z.mergedInto]) delete z.mergedInto;
+    for (const z of Object.values(L.zones)) {
+      if (z.fundedT && z.fundedT > t + 1) {
+        z.model = "rezone";
+        z.fundedT = null;
+        z.buildStartT = null;
+        z.buildFrom = 0;
+      }
+      let snap = null;
+      let snapT = z.createdT;
+      for (const b of L.batches)
+        if (b.zs && b.zs[z.id]) {
+          snap = b.zs[z.id];
+          snapT = b.t;
+        }
+      if (z.model !== "build") z.built = snap ? snap[0] : 0;
+      z.lastT = snapT;
+      if (L.batches.length !== before) z.carry = 0;
+    }
+    if (L.batches.length !== before) for (const s of Object.values(L.sites)) s.carry = 0;
+    if (L.lastCycleT > t) L.lastCycleT = L.batches.length ? L.batches[L.batches.length - 1].t : t;
+    recomputeTotals(L);
+    migrateCityLists(L);
+    L.userStreets = L.userStreets.filter((x) => !(x.t > t + 1));
+    L.protected = L.protected.filter((x) => !(x.t > t + 1));
+    state.ledger = L;
+
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    if (demand) {
+      let present = demand.points.has(markerId());
+      if (!present)
+        for (const k of demand.points.keys())
+          if (k.startsWith(POINT_PREFIX) || k.startsWith(ZONE_POINT_PREFIX)) {
+            present = true;
+            break;
+          }
+      if (!present && (L.batches.length || Object.keys(L.zones).length)) {
+        const r = replayLedger(L, demand);
+        console.log(TAG + " replayed " + r.pops + " commuter groups and " + r.moves + " relocations for this save");
+      }
+      if (!state.blocked) ensureMarker(demand);
+      migrateZones(L, demand);
+    }
+    syncSites(operatingStations(), t);
+    if (fresh && t > 3 * DAY) {
+      const established = t - (TUNING.PLANNING_DAYS + TUNING.RAMP_DAYS) * DAY;
+      for (const site of Object.values(L.sites)) site.openedT = Math.min(site.openedT, established);
+      L.lastCycleT = t - state.settings.cycleDays * DAY;
+    }
+    state.ready = true;
+    Promise.all([loadRoads(), loadRunways()]).then(([ok, rw]) => {
+      if (ok || rw) relayoutZones();
+      if (rw) refreshMap(true);
+      fillOldZoneGaps();
+    });
+    console.log(TAG + " session ready (" + reason + "): " + Object.keys(L.sites).length + " sites, " + Object.keys(L.zones).length + " zones, " + L.batches.length + " batches");
+    emit();
+    refreshMap(true);
+    saveLedger();
+  }
+
+  // Zones made before 2.4 used a flat 40,000 people/km², which was far too dense. Resize them with the
+  // high-rise share of the city (never below the people already moved in) and refund unbuilt funded capacity.
+  function migrateZones(L, demand) {
+    const cityPeople = cityPeopleOf(demand);
+    const t = nowT();
+    for (const z of Object.values(L.zones)) {
+      if (z.density || z.mergedInto) continue;
+      z.density = "high";
+      const oldCap = z.capacity;
+      const builtNow = zoneBuiltNow(z, t);
+      const cap = Math.max(Math.ceil((z.occR + z.occJ) / 100) * 100, zoneCapacity("high", z.areaM2, 1, cityPeople));
+      if (cap >= oldCap) continue;
+      z.capacity = cap;
+      z.buildFrom = Math.min(z.buildFrom || 0, cap);
+      z.built = Math.min(z.built || 0, cap);
+      z.towers = null;
+      let refund = 0;
+      if (z.model === "build") refund = Math.max(0, (oldCap - Math.max(cap, builtNow)) * TUNING.HK_COST_PER_PERSON);
+      if (refund > 0) {
+        safe(() => api.actions.addMoney(Math.round(refund)));
+        z.spent = Math.max(0, (z.spent || 0) - refund);
+      }
+      notify(z.name + " resized from " + fmt(oldCap) + " to " + fmt(cap) + " people (high-rise)" + (refund > 0 ? ", " + money(refund) + " refunded" : "") + ".");
+    }
+  }
+
+  function ensureSession(reason) {
+    const sid = safe(() => api.gameState.getGameSessionId(), null);
+    if (sid && sid !== state.sessionId) loadSession(reason);
+  }
+
+  // ---------------------------------------------------------------- organic sites
+  function syncSites(stations, t) {
+    const L = state.ledger;
+    if (!L) return;
+    const sites = Object.values(L.sites);
+    const byStation = new Map();
+    for (const site of sites) for (const sid of site.stationIds) byStation.set(sid, site);
+    for (const st of stations) {
+      let site = byStation.get(st.id);
+      if (!site) site = sites.find((x) => distM(x.anchor, st.coords) <= TUNING.MERGE_RADIUS_M);
+      if (site) {
+        if (!site.stationIds.includes(st.id)) site.stationIds.push(st.id);
+        if (site.stationIds[0] === st.id && st.name) site.name = st.name;
+        continue;
+      }
+      const id = String(st.id).replace(/[^A-Za-z0-9_-]/g, "") || String(hashStr(String(st.id)));
+      const brg = ((hashStr(String(st.id)) % 360) * Math.PI) / 180;
+      site = {
+        id,
+        name: st.name || "Station",
+        stationIds: [st.id],
+        anchor: [st.coords[0], st.coords[1]],
+        location: offsetLoc(st.coords, TUNING.SITE_OFFSET_M, brg),
+        openedT: t,
+        residents: 0,
+        jobs: 0,
+        carry: 0,
+        routes: 1,
+      };
+      L.sites[id] = site;
+      sites.push(site);
+      byStation.set(st.id, site);
+    }
+    const stationById = new Map(stations.map((s) => [s.id, s]));
+    for (const site of sites) {
+      const routes = new Set();
+      let live = false;
+      for (const sid of site.stationIds) {
+        const st = stationById.get(sid);
+        if (!st) continue;
+        live = true;
+        (st.routeIds || []).forEach((r) => routes.add(r));
+      }
+      site.live = live;
+      if (live) site.routes = Math.max(1, routes.size);
+    }
+  }
+
+  // ---------------------------------------------------------------- the development cycle
+  function buildContext(stations) {
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    if (!demand || !demand.points || demand.points.size === 0) return null;
+    const pts = Array.from(demand.points.values()).filter((p) => p && Array.isArray(p.location));
+    const lat0 = pts[0].location[1];
+    const stationGrid = makeGrid(TUNING.LOCAL_RADIUS_M, lat0);
+    stations.forEach((st) => stationGrid.add(st.coords, st));
+    const pointGrid = makeGrid(TUNING.LOCAL_RADIUS_M, lat0);
+    pts.forEach((p) => pointGrid.add(p.location, p));
+    const served = new Uint8Array(pts.length);
+    const servedIds = new Set();
+    pts.forEach((p, i) => {
+      let hit = false;
+      stationGrid.forNear(p.location, (st) => {
+        if (!hit && distM(p.location, st.coords) <= TUNING.LOCAL_RADIUS_M) hit = true;
+      });
+      served[i] = hit ? 1 : 0;
+      if (hit) servedIds.add(p.id);
+    });
+    return { demand, pts, pointGrid, served, servedIds };
+  }
+
+  function planOrganic(ctx, t, live, out, peopleBudget) {
+    const maxChunks = Math.floor(Math.max(0, peopleBudget) / TUNING.POP_CHUNK);
+    if (maxChunks <= 0) return 0;
+    const s = state.settings;
+    const rate = Math.min(TUNING.MAX_CYCLE_RATE, TUNING.WEEKLY_RATE * (PACE[s.pace] || 1) * gamePace() * (s.cycleDays / 7));
+    const todStations = new Set();
+    for (const z of liveZones(state.ledger)) for (const id of z.stationIds || [z.stationId]) todStations.add(id);
+    const plans = [];
+    for (const site of live) {
+      const age = (t - site.openedT) / DAY;
+      const ramp = clamp((age - TUNING.PLANNING_DAYS) / TUNING.RAMP_DAYS, 0, 1);
+      if (ramp <= 0) continue;
+      const potential = sitePotential(site);
+      const current = site.residents + site.jobs;
+      if (current >= potential) continue;
+      let rider = 0;
+      for (const sid of site.stationIds) rider += stationRidership(sid);
+      const todMul = site.stationIds.some((id) => todStations.has(id)) ? 1 : TUNING.NON_TOD_ORGANIC;
+      const growth = Math.min(potential - current, (potential - current) * rate * todMul * ridershipFactor(rider) * ramp + (site.carry || 0));
+      const n = Math.floor(growth / TUNING.POP_CHUNK);
+      site.carry = growth - n * TUNING.POP_CHUNK;
+      if (n <= 0) continue;
+      let locR = 0;
+      let locJ = 0;
+      ctx.pointGrid.forNear(site.location, (p) => {
+        if (distM(site.location, p.location) <= TUNING.LOCAL_RADIUS_M) {
+          locR += p.residents || 0;
+          locJ += p.jobs || 0;
+        }
+      });
+      plans.push({ site, n, resShare: locR + locJ > 0 ? clamp(locJ / (locR + locJ), 0.25, 0.75) : 0.6 });
+    }
+    const total = plans.reduce((a, p) => a + p.n, 0);
+    const budget = Math.min(maxChunks, Math.max(0, TUNING.MAX_POPS_PER_CYCLE - out.pops.length));
+    const scale = total > budget ? budget / total : 1;
+    // scaled-down shares: whole parts first, then leftover groups to the largest remainders
+    plans.forEach((pl) => (pl.alloc = Math.floor(pl.n * scale)));
+    let spare = budget - plans.reduce((a, pl) => a + pl.alloc, 0);
+    plans
+      .slice()
+      .sort((a, b) => b.n * scale - b.alloc - (a.n * scale - a.alloc))
+      .forEach((pl) => {
+        if (spare > 0 && pl.n * scale - pl.alloc > 0) {
+          pl.alloc++;
+          spare--;
+        }
+      });
+    let usedChunks = 0;
+    for (const plan of plans) {
+      const site = plan.site;
+      const pid = pointId(site.id);
+      const n = Math.min(budget - usedChunks, plan.alloc);
+      if (n <= 0) continue;
+      if (!ctx.demand.points.has(pid) && !out.newPoints.has(pid)) out.newPoints.set(pid, site.location);
+      usedChunks += n;
+      const nRes = Math.floor(n * plan.resShare + Math.random()); // random rounding so small amounts split fairly
+      const smp = buildSamplers(ctx, site.location, null);
+      for (let k = 0; k < nRes && smp.pickJob; k++) out.pops.push([pid, smp.pickJob().id, TUNING.POP_CHUNK]);
+      for (let k = 0; k < n - nRes && smp.pickHome; k++) out.pops.push([smp.pickHome().id, pid, TUNING.POP_CHUNK]);
+    }
+    return usedChunks * TUNING.POP_CHUNK;
+  }
+
+  // Existing commuter groups that could relocate into a zone (from places without transit).
+  function relocationPools(ctx, L, zonePointSet) {
+    const moved = new Set();
+    for (const b of L.batches) for (const m of b.moves || []) moved.add(m[0]);
+    const home = [];
+    const job = [];
+    for (const [id, p] of ctx.demand.popsMap) {
+      if (moved.has(id) || String(id).startsWith("mod-pop") || !(p.size > 0) || p.size > TUNING.MAX_RELOCATE_POP_SIZE) continue;
+      if (isModPoint(p.residenceId) || isModPoint(p.jobId)) continue;
+      if (!ctx.servedIds.has(p.residenceId) && !zonePointSet.has(p.residenceId)) home.push(p);
+      if (!ctx.servedIds.has(p.jobId) && !zonePointSet.has(p.jobId)) job.push(p);
+    }
+    // how much each place has already lost to TOD (moves recorded since 5.0 note where they came from)
+    const out = { r: new Map(), j: new Map() };
+    for (const b of L.batches) for (const m of b.moves || []) if (m[5]) out[m[1]].set(m[5], (out[m[1]].get(m[5]) || 0) + m[3]);
+    const room = { r: new Map(), j: new Map() };
+    // ok(p, end, take): may this group leave its point? take = true books it
+    const ok = (p, end, take) => {
+      const pid = end === "r" ? p.residenceId : p.jobId;
+      let left = room[end].get(pid);
+      if (left === undefined) {
+        const pt = ctx.demand.points.get(pid);
+        const now = pt ? (end === "r" ? pt.residents : pt.jobs) || 0 : 0;
+        const gone = out[end].get(pid) || 0;
+        left = TUNING.RELOCATE_MAX_SHARE * (now + gone) - gone;
+      }
+      if (left < p.size) return false;
+      if (take) room[end].set(pid, left - p.size);
+      else room[end].set(pid, left);
+      return true;
+    };
+    return { home, job, used: new Set(), ok };
+  }
+  function takeFromPool(pool, used, budget, ok) {
+    const picked = [];
+    let got = 0;
+    let rolled = false;
+    for (let tries = 0; tries < 400 && got < budget && pool.length; tries++) {
+      const p = pool[Math.floor(Math.random() * pool.length)];
+      if (used.has(p.id)) continue;
+      if (ok && !ok(p, false)) continue;
+      if (got + p.size > budget * 1.25) {
+        // a budget smaller than one group still moves one now and then, so it averages out right
+        if (got > 0 || rolled) continue;
+        rolled = true; // one roll per call
+        if (Math.random() >= budget / p.size) continue;
+        tries = 400;
+      }
+      used.add(p.id);
+      if (ok) ok(p, true);
+      picked.push(p);
+      got += p.size;
+    }
+    return picked;
+  }
+
+  // Where a zone's growth lands: every bubble in it gets some, bubbles near a station get most
+  // (the same distance bands that set building heights). A spread-out sequence keeps the split
+  // close to the weights without random runs; the ledger records the bubble each batch used.
+  const RING_WEIGHT = [1, 0.35, 0.12]; // within 400 m, 400-800 m, 800-1,200 m
+  const FAR_WEIGHT = 0.05;
+  const weightCache = new Map();
+  function stationDist(z, loc) {
+    let d = Infinity;
+    for (const sp of z.stationPts || []) d = Math.min(d, distM(sp, loc));
+    return d === Infinity ? distM(z.center, loc) : d;
+  }
+  function zonePointWeights(z) {
+    const ids = (z.pointIds || []).concat((z.extraPoints || []).map((x) => x.id));
+    const key = ids.length + ":" + ids[0] + ":" + ids[ids.length - 1] + ":" + (z.stationPts || []).length + ":" + cityVer;
+    const hit = weightCache.get(z.id);
+    if (hit && hit.key === key) return hit;
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    const extra = new Map((z.extraPoints || []).map((x) => [x.id, x.location]));
+    const w = ids.map((id) => {
+      const p = demand && demand.points.get(id);
+      const loc = (p && p.location) || extra.get(id);
+      if (!loc) return FAR_WEIGHT;
+      if (inProtected(z, loc)) return 0; // a park or historic block: left as it is
+      const tr = tierOf(stationDist(z, loc));
+      return tr < 0 ? FAR_WEIGHT : RING_WEIGHT[tr];
+    });
+    if (!w.some((x) => x > 0)) w.fill(1); // everything protected: nothing better to do
+    const cum = [];
+    let sum = 0;
+    for (const x of w) cum.push((sum += x));
+    const out = { key, ids, cum, sum };
+    weightCache.set(z.id, out);
+    return out;
+  }
+  function zoneTargetPoint(z) {
+    const W = zonePointWeights(z);
+    z.rr = (z.rr || 0) + 1;
+    const u = ((z.rr * 0.6180339887) % 1) * W.sum;
+    let i = 0;
+    while (i < W.cum.length - 1 && W.cum[i] <= u) i++; // first bubble whose share covers u: never a zero-weight one
+    return W.ids[i];
+  }
+
+  // Zones bring their own bubbles to land that has none (a golf course, a rail yard, the blocks
+  // right at the station): any building site farther than GAP_M from every bubble gets one, nearest
+  // the station first, and the station area always gets one.
+  const GAP_M = 300;
+  const STATION_BUBBLE_M = 250;
+  const MIN_SPACING_M = 120;
+  function fillZoneGaps(z) {
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    const have = [];
+    for (const id of z.pointIds || []) {
+      const p = demand && demand.points.get(id);
+      if (p && p.location) have.push(p.location);
+    }
+    for (const x of z.extraPoints || []) have.push(x.location);
+    const sites = zoneFootprints(z).map((fp) => centroid(fp.ring.slice(0, 4)));
+    if (!sites.length) sites.push(z.center);
+    sites.sort((a, b) => stationDist(z, a) - stationDist(z, b));
+    const nearest = (loc) => have.reduce((m, q) => Math.min(m, distM(q, loc)), Infinity);
+    const cap = isDistrict(z) ? 14 : 8;
+    const added = [];
+    const t = nowT();
+    const add = (loc) => {
+      let k = (z.extraPoints || []).length;
+      let pid = ZONE_POINT_PREFIX + z.id + "-" + k;
+      while ((demand && demand.points.has(pid)) || (z.extraPoints || []).some((x) => x.id === pid)) pid = ZONE_POINT_PREFIX + z.id + "-" + ++k;
+      const res = demandApi.addDemandPoint({ id: pid, location: [loc[0], loc[1]] });
+      if (isBlocked(res)) return "blocked";
+      if (!res || !res.success) return false;
+      (z.extraPoints = z.extraPoints || []).push({ id: pid, location: [loc[0], loc[1]], t });
+      have.push(loc);
+      added.push(pid);
+      return true;
+    };
+    // the station area first
+    const stationNear = have.some((q) => stationDist(z, q) <= STATION_BUBBLE_M);
+    if (!stationNear) {
+      const spot = sites.find((q) => stationDist(z, q) <= STATION_BUBBLE_M && nearest(q) >= MIN_SPACING_M);
+      if (spot && add(spot) === "blocked") return { blocked: true, added };
+    }
+    for (const q of sites) {
+      if (added.length >= cap) break;
+      if (nearest(q) < GAP_M) continue;
+      if (add(q) === "blocked") return { blocked: true, added };
+    }
+    z.gapFill = 1;
+    weightCache.delete(z.id);
+    return { added };
+  }
+
+  // budget.left: people from city growth that zones may take; budget.unlimited for Finish Now.
+  function planZones(ctx, t, out, budget, opts) {
+    opts = opts || {};
+    const take = () => {
+      if (budget.unlimited) return true;
+      if (budget.left < TUNING.POP_CHUNK) return false;
+      budget.left -= TUNING.POP_CHUNK;
+      budget.used += TUNING.POP_CHUNK;
+      return true;
+    };
+    const L = state.ledger;
+    const s = state.settings;
+    const zones = opts.zoneId ? [L.zones[opts.zoneId]].filter((z) => z && !z.mergedInto) : liveZones(L);
+    if (!zones.length) return 0;
+    const zonePointSet = new Set();
+    for (const z of zones) for (const id of z.pointIds || []) zonePointSet.add(id);
+    let pools = null;
+    out.zs = {};
+    for (const z of zones) {
+      const dtDays = Math.max(0, (t - (z.lastT || z.createdT)) / DAY);
+      z.lastT = t;
+      let rider = 0;
+      for (const sid of z.stationIds || [z.stationId]) rider += stationRidership(sid);
+      // construction
+      if (z.model === "build") z.built = hkBuilt(z, t);
+      else if ((t - (z.planT || z.createdT)) / DAY >= permitDays(z) && z.built < z.capacity) {
+        const growthFactor = clamp(0.6 + 0.2 * s.cityGrowth, 0.6, 1.4);
+        const market = ridershipFactor(rider) * growthFactor * hubOf(z.lines).pace;
+        // a couple of groups' worth of empty space is just the next tenants on their way: ignore it,
+        // or a small zone could never lease its first group and stall
+        const empty = z.built > 0 ? Math.max(0, z.built - (z.occR + z.occJ) - 2 * TUNING.POP_CHUNK) / z.built : 0;
+        z.brake = clamp(1 - (empty - TUNING.BRAKE_FREE) / TUNING.BRAKE_SPAN, TUNING.BRAKE_MIN, 1);
+        z.empty = empty;
+        const rate = Math.min(0.5, TUNING.US_WEEKLY_RATE * gamePace() * (dtDays / 7) * market * z.brake);
+        z.built = Math.min(z.capacity, z.built + (z.capacity - z.built) * rate);
+        if (z.capacity - z.built < 50) z.built = z.capacity;
+      }
+      // income from people already living/working there
+      const income = zoneIncomeYear(z) * (dtDays / 365);
+      if (income > 0 && !opts.zoneId) {
+        out.income += income;
+        z.earned = (z.earned || 0) + income;
+      }
+      // move-ins
+      const vacant = z.built - (z.occR + z.occJ);
+      const weak = (z.lines || 1) <= 1 && z.density === "high" ? 0.6 : 1; // towers far from a hub fill slower
+      // how fast space leases depends on the station: riders and how many lines meet there
+      z.leaseF = clamp(ridershipFactor(rider) * hubOf(z.lines).pace * weak, 0.4, 2);
+      const fill = vacant > 0 ? vacant * (opts.unlimited ? 1 : Math.min(1, TUNING.LEASE_WEEKLY * z.leaseF * gamePace() * (dtDays / 7))) + (z.carry || 0) : 0;
+      let n = Math.floor(Math.min(fill, Math.max(0, vacant)) / TUNING.POP_CHUNK);
+      z.carry = Math.max(0, fill - n * TUNING.POP_CHUNK);
+      n = Math.min(n, Math.max(0, TUNING.MAX_POPS_PER_CYCLE - out.pops.length));
+      if (n > 0) {
+        const share = (ZONE_TYPES[z.type] || ZONE_TYPES.mixed).res;
+        const needR = Math.max(0, z.built * share - z.occR);
+        const needJ = Math.max(0, z.built * (1 - share) - z.occJ);
+        const nR = needR + needJ > 0 ? Math.round((n * needR) / (needR + needJ)) : Math.round(n * share);
+        const nJ = n - nR;
+        if (!pools) pools = relocationPools(ctx, L, zonePointSet);
+        const smp = buildSamplers(ctx, z.center, zonePointSet);
+        // residents: existing residents relocating (up to the relocation share), then newcomers
+        let movedIn = 0;
+        for (const p of takeFromPool(pools.home, pools.used, nR * TUNING.POP_CHUNK * (s.relocate / 100), (q, tk) => pools.ok(q, "r", tk))) {
+          out.moves.push([p.id, "r", zoneTargetPoint(z), p.size, z.id, p.residenceId]);
+          movedIn += p.size;
+        }
+        const newR = Math.max(0, Math.round((nR * TUNING.POP_CHUNK - movedIn) / TUNING.POP_CHUNK));
+        for (let k = 0; k < newR && smp.pickJob && take(); k++) out.pops.push([zoneTargetPoint(z), smp.pickJob().id, TUNING.POP_CHUNK, z.id, "r"]);
+        // jobs: businesses relocating from places without transit, then new jobs
+        let jobsIn = 0;
+        for (const p of takeFromPool(pools.job, pools.used, nJ * TUNING.POP_CHUNK * (s.relocate / 100), (q, tk) => pools.ok(q, "j", tk))) {
+          out.moves.push([p.id, "j", zoneTargetPoint(z), p.size, z.id, p.jobId]);
+          jobsIn += p.size;
+        }
+        const newJ = Math.max(0, Math.round((nJ * TUNING.POP_CHUNK - jobsIn) / TUNING.POP_CHUNK));
+        for (let k = 0; k < newJ && smp.pickHome && take(); k++) out.pops.push([smp.pickHome().id, zoneTargetPoint(z), TUNING.POP_CHUNK, z.id, "j"]);
+      }
+      out.zs[z.id] = [z.built];
+    }
+    return budget.used;
+  }
+
+  // Spends whole 100-person groups from L.otherPool; the rest waits for the next cycle.
+  // Yearly growth rates near stations and away from them (they average out to the city's rate).
+  function growthTiers(ctx) {
+    const K = state.settings.nearGrowth || TUNING.NEAR_GROWTH_DEFAULT;
+    let near = 0, all = 0;
+    const inZone = new Set();
+    for (const z of liveZones(state.ledger)) for (const id of z.pointIds || []) inZone.add(id);
+    ctx.pts.forEach((p, i) => {
+      if (isModPoint(p.id) || inZone.has(p.id)) return; // TOD zones grow by leasing, not from this
+      all += p.residents || 0;
+      if (ctx.served[i]) near += p.residents || 0;
+    });
+    const sh = all > 0 ? near / all : 0, g = state.settings.cityGrowth, d = sh * K + (1 - sh);
+    const cap = state.settings.nearCap || TUNING.NEAR_CAP_DEFAULT;
+    // early on only a sliver of the city is near a station; the ceiling stops that sliver taking
+    // nearly all the growth, and what it can't take goes back to everyone else
+    const nr = Math.min((g * K) / d, g * cap);
+    const fr = sh < 1 ? Math.max(0, (g - sh * nr) / (1 - sh)) : 0;
+    return { share: sh, near: nr, far: fr, nearPeople: near, capped: (g * K) / d > g * cap };
+  }
+  function planCityGrowth(ctx, out) {
+    const L = state.ledger;
+    let n = Math.floor((L.otherPool || 0) / TUNING.POP_CHUNK);
+    const room = Math.max(60, TUNING.MAX_POPS_PER_CYCLE - out.pops.length); // city growth always gets some room
+    if (n > room) n = room;
+    if (n <= 0) return 0;
+    const pts = ctx.pts;
+    // Growth lands where transit is: each person near a station is K times likelier to get it,
+    // up to the near-station ceiling (L.nearCarry, shared with organic growth). With no stations
+    // everyone grows at the base rate; the city as a whole always does.
+    const K = state.settings.nearGrowth || TUNING.NEAR_GROWTH_DEFAULT;
+    const inZone = new Set();
+    for (const z of liveZones(L)) for (const id of z.pointIds || []) inZone.add(id);
+    const cumN = new Float64Array(pts.length), cumF = new Float64Array(pts.length);
+    let tN = 0, tF = 0;
+    for (let i = 0; i < pts.length; i++) {
+      if (!isModPoint(pts[i].id) && !inZone.has(pts[i].id)) {
+        if (ctx.served[i]) tN += pts[i].residents || 0;
+        else tF += pts[i].residents || 0;
+      }
+      cumN[i] = tN;
+      cumF[i] = tF;
+    }
+    if (tN + tF <= 0) return 0;
+    const pickNear = tN > 0 ? makePicker(cumN, tN, pts) : null, pickFar = tF > 0 ? makePicker(cumF, tF, pts) : null;
+    let added = 0;
+    for (let k = 0; k < n; k++) {
+      // the allowance already is the near-station rate (natural pull or the ceiling, whichever is lower)
+      // while organic sites are still growing, one group of the allowance is kept back for them
+      const nearOk = pickNear && (L.nearCarry || 0) >= TUNING.POP_CHUNK * (state.organicWaiting ? 2 : 1);
+      const home = nearOk || !pickFar ? pickNear() : pickFar();
+      if (nearOk) L.nearCarry -= TUNING.POP_CHUNK;
+      const smp = buildSamplers(ctx, home.location, null);
+      if (!smp.pickJob) continue;
+      out.pops.push([home.id, smp.pickJob().id, TUNING.POP_CHUNK]);
+      added += TUNING.POP_CHUNK;
+    }
+    L.otherPool = Math.max(0, (L.otherPool || 0) - added);
+    return added;
+  }
+
+  // opts.zoneId: advance just that zone (skip / accelerate): no city or organic growth, no other zones,
+  // and no income for the skipped days; the regular cycle schedule is left alone.
+  function runCycle(reason, opts) {
+    opts = opts || {};
+    const L = state.ledger;
+    if (!state.ready || !L) return null;
+    state.blocked = false; // challenges lock demand edits; try again each cycle
+    const s = state.settings;
+    const t = nowT();
+    const day = safe(() => api.gameState.getCurrentDay(), 0);
+    const zoneOnly = !!opts.zoneId;
+    const dtDays = zoneOnly ? 0 : Math.max(0, (t - L.lastCycleT) / DAY) || s.cycleDays;
+    const stations = operatingStations();
+    syncSites(stations, t);
+    if (!zoneOnly) L.lastCycleT = t;
+    const ctx = buildContext(stations);
+    if (!ctx) return null;
+
+    const out = { pops: [], moves: [], newPoints: new Map(), income: 0, zs: null };
+    const live = Object.values(L.sites).filter((x) => x.live);
+
+    // Zones lease on their own (their size is already a share of the city, so this can't run away);
+    // the city's normal growth all goes to organic growth near stations and the rest of the city.
+    let totalRes = 0;
+    for (const p of ctx.pts) if (!isModPoint(p.id)) totalRes += p.residents || 0;
+    const boostPct = 0;
+    const days = zoneOnly ? opts.days || 0 : dtDays;
+    const baseNew = totalRes * (s.cityGrowth / 100) * gamePace() * (days / 365);
+    // Fractions of a 100-person group wait in otherPool until there's a whole group.
+    const budget = { left: 0, used: 0, unlimited: true };
+    state.tiers = growthTiers(ctx);
+    planZones(ctx, t, out, budget, opts);
+    const zoneEnd = out.pops.length;
+    let organicUsed = 0;
+    let cityAdded = 0;
+    if (!zoneOnly) {
+      L.otherPool = (L.otherPool || 0) + baseNew + (L.zonePool || 0); // older saves kept a zone share here
+      L.zonePool = 0;
+      // how much may land near stations this cycle (organic growth and normal growth together)
+      const allow = state.tiers.nearPeople * (state.tiers.near / 100) * gamePace() * (days / 365);
+      const carryMax = Math.max(allow * 4, TUNING.POP_CHUNK * 4);
+      L.nearCarry = L.nearCarry === undefined ? carryMax : Math.min(L.nearCarry + allow, carryMax); // a new save starts with a full allowance
+      // organic sites (the visible growth round stations) are first in line for that allowance
+      state.organicWaiting = !!(s.organic && live.some((x) => (t - x.openedT) / DAY >= TUNING.PLANNING_DAYS && x.residents + x.jobs < sitePotential(x)));
+      if (s.organic && live.length) {
+        organicUsed = planOrganic(ctx, t, live, out, Math.min(L.otherPool, L.nearCarry));
+        L.otherPool -= organicUsed;
+        L.nearCarry -= organicUsed;
+      }
+    }
+    const organicEnd = out.pops.length;
+    if (!zoneOnly) cityAdded = planCityGrowth(ctx, out);
+    state.boostPct = boostPct;
+
+    // apply
+    for (const [pid, location] of out.newPoints) {
+      const res = demandApi.addDemandPoint({ id: pid, location });
+      if (isBlocked(res)) {
+        state.blocked = true;
+        emit();
+        return null;
+      }
+    }
+    const known = (id) => ctx.demand.points.has(id) || out.newPoints.has(id);
+    const pops = out.pops.filter((e) => known(e[0]) && known(e[1]));
+    if (pops.length) {
+      const res = demandApi.addPops(pops.map((e) => ({ residenceId: e[0], jobId: e[1], size: e[2] })));
+      if (!res || !res.success) {
+        if (isBlocked(res)) state.blocked = true;
+        console.warn(TAG + " addPops failed", res && res.error);
+        emit();
+        return null;
+      }
+      if (res.popIds) applied.popIds.push(...res.popIds);
+    }
+    let moves = out.moves;
+    if (moves.length) {
+      const upd = moves.map((m) => (m[1] === "j" ? { id: m[0], jobId: m[2] } : { id: m[0], residenceId: m[2] }));
+      trackMoves(upd, ctx.demand && ctx.demand.popsMap);
+      const res = demandApi.updatePops(upd);
+      if (!res || !res.success) {
+        console.warn(TAG + " updatePops failed", res && res.error);
+        moves = [];
+      }
+    }
+    if (out.income > 0) safe(() => api.actions.addMoney(Math.round(out.income)));
+    if (pops.length || moves.length || out.zs) L.batches.push({ t, day, pops, moves, zs: out.zs || undefined });
+    recomputeTotals(L);
+
+    let orgR = 0, orgJ = 0, zoneR = 0, zoneJ = 0, moved = 0;
+    pops.forEach((e, i) => {
+      if (e[3]) {
+        if (e[4] === "j") zoneJ += e[2];
+        else zoneR += e[2];
+      } else if (i >= zoneEnd && i < organicEnd) {
+        if (siteIdOf(e[0])) orgR += e[2];
+        if (siteIdOf(e[1])) orgJ += e[2];
+      }
+    });
+    for (const m of moves) {
+      moved += m[3];
+      if (m[1] === "j") zoneJ += m[3];
+      else zoneR += m[3];
+    }
+    const summary = { day, residents: orgR + zoneR, jobs: orgJ + zoneJ, moved, city: cityAdded, boostPct, income: out.income, reason };
+    if (!summary.residents && !summary.jobs) {
+      const planning = live.filter((x) => siteStatus(x, t) === "planning").length;
+      summary.note = Object.keys(L.zones).length
+        ? "zones are still in permits or demolition"
+        : planning && planning === live.length
+        ? "every site is still in planning"
+        : "nothing near stations had room to grow";
+    }
+    state.lastCycle = summary;
+    if (reason === "scheduled") saveLedgerSoon();
+    else saveLedger();
+    emit();
+    refreshMap(true);
+    if (DEV || window.__TOD_TEST__) console.log(TAG + " day " + day + ": +" + summary.residents + " residents, +" + summary.jobs + " jobs near stations, " + moved + " relocated, +" + cityAdded + " city growth (" + reason + ")");
+    // Scheduled cycles are summed into one notification a week; manual runs report right away.
+    const msg = (r, j, mv, inc, when) =>
+      "+" + fmt(r) + " residents and +" + fmt(j) + " jobs in TOD areas" + when + (mv ? " (" + fmt(mv) + " moved in)" : "") + (inc > 0 ? ", " + money(inc) + " income" : "");
+    if (reason === "scheduled") {
+      const acc = state.notifyAcc && state.notifyAcc.sid === state.sessionId ? state.notifyAcc : (state.notifyAcc = { sid: state.sessionId, r: 0, j: 0, m: 0, inc: 0, t0: t - dtDays * DAY });
+      acc.r += summary.residents;
+      acc.j += summary.jobs;
+      acc.m += moved;
+      acc.inc += out.income;
+      if (t - acc.t0 >= 7 * DAY - 60) {
+        if (s.notify && (acc.r || acc.j)) notify(msg(acc.r, acc.j, acc.m, acc.inc, s.cycleDays < 7 ? " this week" : ""));
+        state.notifyAcc = { sid: state.sessionId, r: 0, j: 0, m: 0, inc: 0, t0: t };
+      }
+    } else if (s.notify && (summary.residents || summary.jobs)) notify(msg(summary.residents, summary.jobs, moved, out.income, ""));
+    return summary;
+  }
+
+  function onDay() {
+    ensureSession("day change");
+    if (!state.ready || !state.ledger) return;
+    const t = nowT();
+    if (state.settings.enabled && t - state.ledger.lastCycleT >= state.settings.cycleDays * DAY - 60) runCycle("scheduled");
+    else {
+      syncSites(operatingStations(), t);
+      emit();
+      refreshMap(true);
+    }
+  }
+
+  // ---------------------------------------------------------------- creating zones
+  function zoneProposal(verts) {
+    const out = zoneProposalRaw(verts);
+    if (out.error) return out;
+    out.protectFrac = Math.min(0.8, proposalProtect(out));
+    out.openCap = out.capacity;
+    if (out.protectFrac > 0) out.capacity = Math.max(TUNING.ZONE_MIN_CAPACITY, round100(out.capacity * (1 - out.protectFrac)));
+    return out;
+  }
+  function zoneProposalRaw(verts) {
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    const poly = verts.slice();
+    const an = analyzeArea(poly);
+    if (!an.stations.length) return { error: "The outline has to reach within 800 m of a station." };
+    const inside = [];
+    let res = 0;
+    let jobs = 0;
+    if (demand)
+      for (const p of demand.points.values()) {
+        if (isModPoint(p.id) || !pointInPolygon(p.location, poly)) continue;
+        inside.push(p.id);
+        res += p.residents || 0;
+        jobs += p.jobs || 0;
+      }
+    const cityPeople = baseCityPeople(demand);
+    const density = "mid";
+    return Object.assign(
+      { station: an.stations[0], polygon: poly, areaM2: an.area, pointIds: inside, existingR: res, existingJ: jobs, cityPeople, density, type: "mixed", model: "rezone" },
+      { airportArea: an.airportArea, heightCap: an.heightCap, airports: an.airports, airHist: an.airHist, airW: an.airW, airMin: an.airMin, airMax: an.airMax },
+      { effArea: an.effArea, tierArea: an.tierArea, lines: an.lines, stationIds: an.stationIds, stationPts: an.stationPts, stationNames: an.stations.map((st) => st.name || "Station") },
+      { capacity: Math.max(TUNING.ZONE_MIN_CAPACITY, round100(zoneCapacity(density, an.effArea, an.lines, cityPeople) * airFactor(an, density, null))) }
+    );
+  }
+  // protected land already drawn there takes its share off a new zone
+  function proposalProtect(p) {
+    const fake = { id: "proposal", polygon: p.polygon, stationPts: p.stationPts, center: centroid(p.polygon) };
+    touchCache.delete("proposal:protected");
+    const P = touching(fake, "protected");
+    touchCache.delete("proposal:protected");
+    return P.length ? protectedFrac(fake, P) : 0;
+  }
+  function proposalCost(p) {
+    const dk = p.density === "district" ? 2 : 1;
+    return p.model === "build" ? p.capacity * costPerPerson(p.density, p.lines) + p.areaM2 * TUNING.HK_DEMOLITION_PER_M2 * dk : p.areaM2 * TUNING.REZONE_FEE_PER_M2 * dk;
+  }
+
+  function createZone(p) {
+    const L = state.ledger;
+    if (!L || !state.ready) return { ok: false, error: "No game loaded" };
+    const cost = proposalCost(p);
+    const budget = safe(() => api.gameState.getBudget(), Infinity);
+    if (budget < cost) return { ok: false, error: "Not enough money (" + money(cost) + " needed)" };
+    const t = nowT();
+    let id = "z" + Math.floor(t) + "-" + (hashStr(JSON.stringify(p.polygon)) % 100000);
+    // the same outline drawn again in the same game second (or a point left behind) must not clash
+    const pts0 = safe(() => api.gameState.getDemandData().points, null);
+    for (let n = 2; L.zones[id] || (pts0 && pts0.has(ZONE_POINT_PREFIX + id + "-0")); n++) id = id.replace(/~\d+$/, "") + "~" + n;
+    const z = {
+      id,
+      name: (p.station.name || "Station") + (p.density === "district" ? " District" : " TOD"),
+      stationId: p.station.id,
+      stationIds: p.stationIds.slice(),
+      stationPts: p.stationPts.slice(),
+      heightCap: p.heightCap || null,
+      maxHeight: p.maxHeight || null,
+      airports: p.airports || [],
+      airHist: p.airHist || [],
+      airW: p.airW || 0,
+      lines: p.lines,
+      effArea: p.effArea,
+      polygon: p.polygon,
+      center: centroid(p.polygon),
+      areaM2: p.areaM2,
+      type: p.density === "district" && p.type === "housing" ? "mixed" : p.type,
+      density: p.density || "mid",
+      model: p.model,
+      capacity: p.capacity,
+      protectFrac: p.protectFrac || 0,
+      openCap: p.protectFrac ? p.openCap : null,
+      pointIds: p.pointIds.slice(),
+      extraPoints: [],
+      createdT: t,
+      lastT: t,
+      buildStartT: p.model === "build" ? t : null,
+      buildFrom: 0,
+      fundedT: p.model === "build" ? t : null,
+      built: 0,
+      occR: 0,
+      occJ: 0,
+      carry: 0,
+      spent: cost,
+      earned: 0,
+    };
+    // Place the towers now, while the zone is on screen and its streets can be read.
+    const fps = zoneFootprints(z);
+    // Land with no bubbles (and the station area) gets new ones on the new building sites.
+    if (fps && fillZoneGaps(z).blocked) {
+      for (const x of z.extraPoints) safe(() => demandApi.removeDemandPoint(x.id));
+      return { ok: false, error: "The game blocks population changes during challenges" };
+    }
+    if (!z.pointIds.length && !z.extraPoints.length) return { ok: false, error: "Could not place the zone" };
+    if (cost > 0) safe(() => api.actions.subtractMoney(Math.round(cost)));
+    L.zones[id] = z;
+    saveLedger();
+    emit();
+    refreshMap(true);
+    notify(
+      z.name + ": " + (z.model === "build" ? "demolition starts now, " + money(cost) + " committed." : "area rezoned for " + money(cost) + ". Developers can break ground in " + permitDays(z) + " days."),
+      "success"
+    );
+    openLists["card-" + z.id] = true; // a new zone's card starts open
+    return { ok: true, zone: z };
+  }
+
+  function fundZone(zid) {
+    const L = state.ledger;
+    const z = L && L.zones[zid];
+    if (!z || z.model === "build") return;
+    const t = nowT();
+    const cost = zoneFundCost(z, t);
+    const budget = safe(() => api.gameState.getBudget(), Infinity);
+    if (budget < cost) {
+      notify("Not enough money to fund " + z.name + " (" + money(cost) + " needed).", "error");
+      return;
+    }
+    safe(() => api.actions.subtractMoney(Math.round(cost)));
+    z.model = "build";
+    z.fundedT = t;
+    z.buildStartT = z.built > 0 ? t - demoDays(z) * DAY : t; // already cleared if developers started
+    z.buildFrom = z.built;
+    if (!(z.built > 0)) z.towers = null; // nothing built yet: lay it out as a funded zone
+    z.spent = (z.spent || 0) + cost;
+    saveLedger();
+    emit();
+    refreshMap(true);
+    notify(z.name + " is now publicly funded: " + money(cost) + " committed.", "success");
+  }
+
+  // Move a zone's clock forward by `days` (its waits, construction and move-ins), then run a cycle.
+  // Used by Accelerate (and by Skip 2 Weeks in the Dev build).
+  function advanceZone(zid, days) {
+    const L = state.ledger;
+    const z = L && L.zones[zid];
+    if (!z) return null;
+    const d = days * DAY;
+    if (z.planT) z.planT -= d;
+    z.createdT -= d;
+    if (z.buildStartT != null) z.buildStartT -= d;
+    if (z.fundedT) z.fundedT -= d;
+    z.lastT = (z.lastT || nowT()) - d;
+    return runCycle("skip " + days + " days", { zoneId: zid, days });
+  }
+
+  // Accelerate (paid): move one zone two weeks ahead.
+  //   Funded: overtime crews (30% premium on the work pulled forward; half the demolition cost if still demolishing).
+  //   Rezoned: expedited permits (75% of the rezoning fee) or developer incentives (15% of what's pulled forward).
+  const ACCEL_DAYS = 14;
+  function accelInfo(z, t) {
+    const stage = zoneStage(z, t).key;
+    if (stage === "complete") return null;
+    const dk = isDistrict(z) ? 2 : 1;
+    let cost, label;
+    if (z.model === "build") {
+      if (stage === "demolition") {
+        cost = z.areaM2 * TUNING.HK_DEMOLITION_PER_M2 * dk * 0.5;
+        label = "Overtime Demolition";
+      } else {
+        cost = Math.max(0, hkBuilt(z, t + ACCEL_DAYS * DAY) - hkBuilt(z, t)) * costPerPerson(z.density, z.lines || 1) * 0.3;
+        label = "Overtime Crews";
+      }
+    } else if (stage === "permits") {
+      cost = z.areaM2 * TUNING.REZONE_FEE_PER_M2 * dk * 0.75;
+      label = "Expedite Permits";
+    } else {
+      const pulled = (z.capacity - (z.built || 0)) * Math.min(0.5, TUNING.US_WEEKLY_RATE * (ACCEL_DAYS / 7) * hubOf(z.lines).pace);
+      cost = pulled * costPerPerson(z.density, z.lines || 1) * 0.15;
+      label = "Developer Incentives";
+    }
+    return { cost: Math.max(250000, Math.round(cost)), label };
+  }
+  function accelerateZone(zid) {
+    const L = state.ledger;
+    const z = L && L.zones[zid];
+    if (!z) return null;
+    const info = accelInfo(z, nowT());
+    if (!info) return null;
+    if (safe(() => api.gameState.getBudget(), Infinity) < info.cost) {
+      notify("Not enough money to accelerate " + z.name + " (" + money(info.cost) + " needed).", "error");
+      return null;
+    }
+    safe(() => api.actions.subtractMoney(info.cost));
+    z.spent = (z.spent || 0) + info.cost;
+    const r = advanceZone(zid, ACCEL_DAYS);
+    notify(z.name + ": " + info.label.toLowerCase() + " moved it 2 weeks ahead for " + money(info.cost) + ".", "success");
+    return r;
+  }
+
+  // @dev-start
+  // Testing: finish construction now and fill it completely on this cycle.
+  function completeZone(zid) {
+    const L = state.ledger;
+    const z = L && L.zones[zid];
+    if (!z) return null;
+    const t = nowT();
+    if (z.model === "build") z.buildStartT = Math.min(z.buildStartT, t - (demoDays(z) + conDays(z)) * DAY);
+    else {
+      z.createdT = Math.min(z.createdT, t - permitDays(z) * DAY);
+      if (z.planT) z.planT = Math.min(z.planT, t - permitDays(z) * DAY);
+      z.built = z.capacity;
+    }
+    z.lastT = Math.min(z.lastT || t, t - 30 * DAY); // long enough that every vacancy fills
+    return runCycle("complete zone", { zoneId: zid, days: 30, unlimited: true });
+  }
+  // @dev-end
+
+
+  // Smallest gap (m) between two outlines; 0 if they overlap.
+  function polygonGap(a, b) {
+    if (a.some((q) => pointInPolygon(q, b)) || b.some((q) => pointInPolygon(q, a))) return 0;
+    const kx = 111320 * Math.cos(a[0][1] * RAD);
+    let best = Infinity;
+    const scan = (P, Q) => {
+      for (const q of P)
+        for (let i = 0; i < Q.length; i++) best = Math.min(best, segDistance(q, Q[i], Q[(i + 1) % Q.length], kx, 111320).d);
+    };
+    scan(a, b);
+    scan(b, a);
+    return best;
+  }
+  function convexHull(pts) {
+    const P = pts.map((q) => [q[0], q[1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const lower = [];
+    for (const q of P) {
+      while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], q) <= 0) lower.pop();
+      lower.push(q);
+    }
+    const upper = [];
+    for (let i = P.length - 1; i >= 0; i--) {
+      const q = P[i];
+      while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], q) <= 0) upper.pop();
+      upper.push(q);
+    }
+    return lower.slice(0, -1).concat(upper.slice(0, -1));
+  }
+  // Zones that overlap or sit within 400 m of this one (and of each other, transitively).
+  function mergeGroup(z) {
+    const L = state.ledger;
+    const others = liveZones(L).filter((o) => o.id !== z.id);
+    const group = [z];
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const o of others) {
+        if (group.includes(o)) continue;
+        if (group.some((g) => polygonGap(g.polygon, o.polygon) <= 400)) {
+          group.push(o);
+          grew = true;
+        }
+      }
+    }
+    return group;
+  }
+  const mergeCache = new Map();
+  function mergeInfo(z) {
+    const group = mergeGroup(z);
+    if (group.length < 2) return null;
+    const key = group.map((g) => g.id + ":" + g.capacity + ":" + g.model).sort().join("|") + "@" + state.settings.cityGrowth;
+    if (mergeCache.has(key)) return mergeCache.get(key);
+    const t = nowT();
+    const hull = convexHull(group.flatMap((g) => g.polygon));
+    const an = analyzeArea(hull);
+    const cityPeople = baseCityPeople(safe(() => api.gameState.getDemandData(), null));
+    let occ = 0, builtNow = 0, areas = 0;
+    for (const g of group) {
+      occ += g.occR + g.occJ;
+      builtNow += zoneBuiltNow(g, t);
+      areas += g.areaM2;
+    }
+    const capacity = Math.max(Math.ceil(occ / 100) * 100, Math.ceil(builtNow / 100) * 100, round100(zoneCapacity("district", an.effArea, an.lines, cityPeople) * airFactor(an, "district", null)));
+    const model = group.some((g) => g.model === "build") ? "build" : "rezone";
+    const extraArea = Math.max(0, an.area - areas);
+    const cost =
+      model === "build"
+        ? Math.max(0, capacity - builtNow) * costPerPerson("district", an.lines) + extraArea * TUNING.HK_DEMOLITION_PER_M2 * 2
+        : Math.max(0, an.area * TUNING.REZONE_FEE_PER_M2 * 2 - areas * TUNING.REZONE_FEE_PER_M2);
+    const info = { group, hull, an, capacity, model, cost, builtNow, ok: an.lines >= 2 && !an.heightCap };
+    mergeCache.set(key, info);
+    return info;
+  }
+  function mergeZones(zid) {
+    const L = state.ledger;
+    const z = L && L.zones[zid];
+    if (!z) return { ok: false };
+    const info = mergeInfo(z);
+    if (!info || !info.ok) return { ok: false, error: "Merging needs 2+ lines within the combined area." };
+    const budget = safe(() => api.gameState.getBudget(), Infinity);
+    if (budget < info.cost) {
+      notify("Not enough money to merge (" + money(info.cost) + " needed).", "error");
+      return { ok: false };
+    }
+    const t = nowT();
+    const snapshot = JSON.parse(JSON.stringify(z));
+    const members = info.group.filter((g) => g !== z);
+    const ptIds = new Set(z.pointIds);
+    const extras = (z.extraPoints || []).slice();
+    // the buildings already standing in every zone stay up and are redeveloped bit by bit
+    const legacy = [];
+    for (const g of info.group) for (const b of standingBuildings(g, t)) legacy.push({ ring: b.ring.map((q) => [Math.round(q[0] * 1e6) / 1e6, Math.round(q[1] * 1e6) / 1e6]), height: Math.round(b.height * 10) / 10 });
+    let spent = z.spent || 0, earned = z.earned || 0;
+    for (const g of members) {
+      g.mergedInto = z.id;
+      g.mergedT = t;
+      (g.pointIds || []).forEach((id) => ptIds.add(id));
+      (g.extraPoints || []).forEach((x) => extras.push(x));
+      spent += g.spent || 0;
+      earned += g.earned || 0;
+    }
+    if (info.cost > 0) safe(() => api.actions.subtractMoney(Math.round(info.cost)));
+    Object.assign(z, {
+      name: ((info.an.stations[0] && info.an.stations[0].name) || "Station") + " District",
+      polygon: info.hull,
+      center: centroid(info.hull),
+      areaM2: info.an.area,
+      effArea: info.an.effArea,
+      lines: info.an.lines,
+      stationIds: info.an.stationIds,
+      stationPts: info.an.stationPts,
+      heightCap: info.an.heightCap || null,
+      maxHeight: null,
+      airports: info.an.airports || [],
+      airHist: info.an.airHist || [],
+      airW: info.an.airW || 0,
+      stationId: info.an.stationIds[0],
+      density: "district",
+      type: z.type === "housing" ? "mixed" : z.type,
+      model: info.model,
+      capacity: info.capacity,
+      pointIds: Array.from(ptIds),
+      extraPoints: extras,
+      legacy,
+      legacyFrom: info.builtNow,
+      built: info.builtNow,
+      buildFrom: info.builtNow,
+      buildStartT: info.model === "build" ? t - (info.builtNow > 0 ? demoDays({ density: "district" }) * DAY : 0) : null,
+      fundedT: info.model === "build" ? t : z.fundedT,
+      planT: t,
+      lastT: t,
+      carry: 0,
+      spent: spent + info.cost,
+      earned,
+      towers: null,
+      premerge: { t, snapshot, members: members.map((g) => g.id) },
+    });
+    const protectedAreas = zoneProtected(z);
+    if (protectedAreas.length) {
+      // the District's room shrinks by the share of its land near transit that is protected
+      z.protectFrac = protectedFrac(z, protectedAreas);
+      z.openCap = z.capacity;
+      z.capacity = Math.max(Math.ceil(info.builtNow / 100) * 100, TUNING.ZONE_MIN_CAPACITY, round100(z.capacity * (1 - z.protectFrac)));
+    } else {
+      z.protectFrac = 0;
+      z.openCap = null;
+    }
+    recomputeTotals(L);
+    zoneFootprints(z);
+    fillZoneGaps(z);
+    mergeCache.clear();
+    saveLedger();
+    emit();
+    refreshMap(true);
+    notify(z.name + " created from " + (members.length + 1) + " zones" + (info.cost > 0 ? " for " + money(info.cost) : "") + ".", "success");
+    openLists["card-" + z.id] = true; // a new zone's card starts open
+    return { ok: true, zone: z };
+  }
+
+  function stopZone(zid) {
+    const L = state.ledger;
+    const z = L && L.zones[zid];
+    if (!z) return;
+    // Stop further development; people who already moved in stay.
+    const t = nowT();
+    z.capacity = Math.max(100, Math.round(Math.max(z.occR + z.occJ, zoneBuiltNow(z, t))));
+    if (z.model === "build") {
+      z.buildFrom = z.capacity;
+      z.buildStartT = t - (demoDays(z) + conDays(z)) * DAY;
+    }
+    z.built = z.capacity;
+    saveLedger();
+    emit();
+    refreshMap(true);
+  }
+
+  // drawing on the map
+  let airWasShown = false;
+  function setDraw(patch) {
+    state.draw = Object.assign({}, state.draw, patch);
+    emit();
+    refreshDrawLayer();
+    if (airShown() !== airWasShown) {
+      airWasShown = airShown();
+      refreshAir();
+    }
+    const map = getMap();
+    if (map) {
+      const drawing = state.draw.phase === "station" || state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect";
+      safe(() => (map.getCanvas().style.cursor = drawing ? "crosshair" : ""));
+      safe(() => (drawing ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable()));
+    }
+  }
+  function startDrawing() {
+    if (!state.ready) return notify("Load a game first.");
+    const rings = [];
+    for (const st of zoneStationsAll())
+      [400, 800, 1200].forEach((r) => rings.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [circleRing(st.coords, r, 48)] }, properties: { kind: "r" + r } }));
+    setDraw({ phase: "shape", station: null, verts: [], hover: null, proposal: null, rings });
+  }
+  function cancelDrawing() {
+    const wasStreets = state.draw.phase === "streets" || state.draw.phase === "protect";
+    setDraw({ phase: "idle", station: null, verts: [], hover: null, proposal: null, rings: null, zoneId: null, lines: null });
+    if (wasStreets) refreshMap(true);
+  }
+  // Drawing streets and protected areas: anywhere on the map, with or without a zone there yet.
+  // Zones they touch are laid out again around them; a zone drawn later uses them too.
+  function startCityTool(phase, zid) {
+    if (!state.ready || !state.ledger) return notify("Load a game first.");
+    const z = zid && activeZone(state.ledger, zid);
+    if (z) flyTo(z.center);
+    const name = phase === "streets" ? "userStreets" : "protected";
+    setDraw({ phase, zoneId: z ? z.id : null, lines: cityList(name).map((x) => x.pts.map((q) => q.slice())), verts: [], hover: null, proposal: null, rings: null });
+    refreshMap(true);
+  }
+  const startStreets = (zid) => startCityTool("streets", zid);
+  const startProtect = (zid) => startCityTool("protect", zid);
+  function finishStreet() {
+    const d = state.draw;
+    if (d.phase !== "streets") return;
+    setDraw({ lines: d.verts.length >= 2 ? d.lines.concat([d.verts]) : d.lines, verts: [], hover: null });
+  }
+  function finishArea() {
+    const d = state.draw;
+    if (d.phase !== "protect") return;
+    setDraw({ lines: d.verts.length >= 3 ? d.lines.concat([d.verts]) : d.lines, verts: [], hover: null });
+  }
+  const roundPts = (pts) => pts.map((q) => [Math.round(q[0] * 1e6) / 1e6, Math.round(q[1] * 1e6) / 1e6]);
+  function keepTimes(old, pts, t) {
+    // unchanged drawings keep when they were made (loading an earlier save drops later ones)
+    const when = new Map(old.map((x) => [JSON.stringify(x.pts), x.t]));
+    return pts.map((p) => ({ pts: p, t: when.has(JSON.stringify(p)) ? when.get(JSON.stringify(p)) : t }));
+  }
+  function saveStreets() {
+    finishStreet();
+    const d = state.draw;
+    const L = state.ledger;
+    if (!L) return cancelDrawing();
+    const t = nowT();
+    const before = new Map(liveZones(L).map((z) => [z.id, JSON.stringify(zoneUserStreets(z))]));
+    L.userStreets = keepTimes(L.userStreets || [], d.lines.filter((l) => l.length >= 2).map(roundPts), t);
+    cityChanged();
+    const redone = [];
+    for (const z of liveZones(L))
+      if (JSON.stringify(zoneUserStreets(z)) !== before.get(z.id)) {
+        z.towers = null;
+        zoneFootprints(z);
+        redone.push(z.name);
+      }
+    saveLedger();
+    cancelDrawing();
+    notify(L.userStreets.length + (L.userStreets.length === 1 ? " street" : " streets") + " saved" + (redone.length ? "; " + redone.join(", ") + " laid out again around them." : ". Zones you draw over them will use them."));
+  }
+  function saveProtected() {
+    finishArea();
+    const d = state.draw;
+    const L = state.ledger;
+    if (!L) return cancelDrawing();
+    const t = nowT();
+    const next = keepTimes(L.protected || [], d.lines.filter((a) => a.length >= 3).map(roundPts), t);
+    // work out each zone's new room first, so nothing changes if one can't be done
+    const prev = L.protected;
+    L.protected = next;
+    cityChanged();
+    const plan = [];
+    let cost = 0;
+    for (const z of liveZones(L)) {
+      const frac = protectedFrac(z, zoneProtected(z));
+      if (Math.abs(frac - (z.protectFrac || 0)) < 1e-6 && !(frac === 0 && z.protectFrac)) continue;
+      if (frac > 0.8) {
+        L.protected = prev;
+        cityChanged();
+        return notify(z.name + " would be almost all protected. Leave at least a fifth of it to build on.", "error");
+      }
+      const openCap = z.openCap || round100(z.capacity / Math.max(0.2, 1 - (z.protectFrac || 0)));
+      // never below what is already built: protecting land doesn't knock anything down
+      const want = Math.max(Math.ceil(zoneBuiltNow(z, t) / 100) * 100, round100(openCap * (1 - frac)));
+      if (z.model === "build" && want > z.capacity) cost += (want - z.capacity) * costPerPerson(z.density, z.lines || 1);
+      plan.push({ z, frac, openCap, want });
+    }
+    if (cost > 0 && safe(() => api.gameState.getBudget(), Infinity) < cost) {
+      L.protected = prev;
+      cityChanged();
+      return notify("Not enough money to build on that land again (" + money(cost) + " needed).", "error");
+    }
+    const notes = [];
+    for (const { z, frac, openCap, want } of plan) {
+      const oldCap = z.capacity;
+      z.openCap = openCap;
+      const r = resizeZone(z, want, t, "build on that land again");
+      z.protectFrac = frac;
+      z.towers = null;
+      zoneFootprints(z);
+      if (r) notes.push(z.name + " room " + fmt(oldCap) + " \u2192 " + fmt(r.cap) + (r.paid ? " (" + money(r.paid) + ")" : r.refund ? " (" + money(r.refund) + " back)" : ""));
+    }
+    saveLedger();
+    cancelDrawing();
+    notify(L.protected.length + (L.protected.length === 1 ? " protected area" : " protected areas") + (notes.length ? ". " + notes.join("; ") + "." : ". Zones drawn over them will leave them alone."));
+  }
+  function finishShape() {
+    const d = state.draw;
+    if (d.phase !== "shape" || d.verts.length < 3) return;
+    const p = zoneProposal(d.verts);
+    if (p.error) {
+      notify(p.error, "error");
+      return;
+    }
+    if (p.areaM2 < 5000) {
+      notify("That zone is too small. Outline at least a city block.", "error");
+      return;
+    }
+    setDraw({ phase: "confirm", proposal: p, hover: null });
+  }
+  function onMapClick(e) {
+    const d = state.draw;
+    if (d.phase === "idle" || d.phase === "confirm" || !e || !e.lngLat) return;
+    const loc = [e.lngLat.lng, e.lngLat.lat];
+    if (d.phase === "streets" || d.phase === "protect") {
+      const last = d.verts[d.verts.length - 1];
+      if (last && distM(last, loc) < 3) return;
+      setDraw({ verts: d.verts.concat([loc]) });
+      return;
+    }
+    if (d.phase === "shape") {
+      const v = loc;
+      const last = d.verts[d.verts.length - 1];
+      if (last && distM(last, v) < 3) return; // the second click of a double-click
+      setDraw({ verts: d.verts.concat([v]) });
+    }
+  }
+  function undoPoint() {
+    const d = state.draw;
+    if (d.phase === "shape" && d.verts.length) setDraw({ verts: d.verts.slice(0, -1) });
+    if (d.phase === "streets" || d.phase === "protect") {
+      if (d.verts.length) setDraw({ verts: d.verts.slice(0, -1) });
+      else if (d.lines.length) setDraw({ lines: d.lines.slice(0, -1), verts: d.lines[d.lines.length - 1].slice(0, -1) }); // reopen the last street
+    }
+  }
+  function onMapContextMenu(e) {
+    if (state.draw.phase !== "shape" && state.draw.phase !== "streets" && state.draw.phase !== "protect") return;
+    if (e && e.preventDefault) e.preventDefault();
+    if (e && e.originalEvent && e.originalEvent.preventDefault) e.originalEvent.preventDefault();
+    undoPoint();
+  }
+  function onMapDblClick(e) {
+    if (state.draw.phase !== "shape" && state.draw.phase !== "streets" && state.draw.phase !== "protect") return;
+    if (e && e.preventDefault) e.preventDefault();
+    if (state.draw.phase === "streets") return finishStreet();
+    if (state.draw.phase === "protect") return finishArea();
+    finishShape();
+  }
+  function onMapMove(e) {
+    if ((state.draw.phase !== "shape" && state.draw.phase !== "streets" && state.draw.phase !== "protect") || !e || !e.lngLat) return;
+    state.draw.hover = [e.lngLat.lng, e.lngLat.lat];
+    refreshDrawLayer();
+  }
+
+  // ---------------------------------------------------------------- map layers
+  function getMap() {
+    return mapRef || safe(() => api.utils.getMap(), null);
+  }
+  const isDark = () => safe(() => api.ui.getResolvedTheme(), "dark") === "dark";
+  const mapColors = () => safe(() => api.gameState.getMapColors(isDark()), null) || {};
+
+  function sitesData() {
+    const features = [];
+    const L = state.ledger;
+    const t = nowT();
+    if (L && state.settings.organic)
+      for (const site of Object.values(L.sites)) {
+        const total = site.residents + site.jobs;
+        if (total <= 0 && !site.live) continue;
+        features.push({ type: "Feature", geometry: { type: "Point", coordinates: site.location }, properties: { name: site.name, total, status: STATUS_CODE[siteStatus(site, t)] } });
+      }
+    return { type: "FeatureCollection", features };
+  }
+  function zonesData() {
+    const features = [];
+    const L = state.ledger;
+    const t = nowT();
+    if (L)
+      for (const z of liveZones(L)) {
+        const stage = zoneStage(z, t).key;
+        const builtFrac = z.capacity ? zoneBuiltNow(z, t) / z.capacity : 1;
+        features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(z.polygon)] }, properties: { name: z.name, stage, built: builtFrac } });
+      }
+    if (L && state.draw.phase !== "protect") for (const a of L.protected || []) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(a.pts)] }, properties: { kind: "protected" } });
+    return { type: "FeatureCollection", features };
+  }
+  function buildingsData() {
+    const features = [];
+    const L = state.ledger;
+    const t = nowT();
+    if (L)
+      for (const z of liveZones(L)) {
+        const p = newLotFrac(z, t);
+        const fps = zoneFootprints(z);
+        const n = fps.length;
+        for (const o of standingLegacy(z, t))
+          for (const pt of towerMassing(o.ring, o.height)) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [pt.ring].concat(pt.holes || []) }, properties: { base: Math.round(pt.base * 10) / 10, height: Math.round(pt.top * 10) / 10, k: pt.k, done: 1 } });
+        fps.forEach((fp, i) => {
+          const local = lotStage(p, i, n);
+          if (local <= 0) return;
+          const parts = local >= 1 ? towerMassing(fp.ring, fp.height) : constructionMassing(fp.ring, fp.height, Math.max(3, fp.height * local));
+          for (const pt of parts) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [pt.ring].concat(pt.holes || []) }, properties: { base: Math.round(pt.base * 10) / 10, height: Math.round(pt.top * 10) / 10, k: pt.k, done: local >= 1 ? 1 : 0 } });
+        });
+      }
+    return { type: "FeatureCollection", features };
+  }
+  function streetsData() {
+    const features = [];
+    const L = state.ledger;
+    const t = nowT();
+    if (L)
+      for (const z of liveZones(L)) {
+        if (state.draw.phase === "streets") continue; // being edited: shown by the drawing layer
+        const open = z.model === "build" || zoneBuiltNow(z, t) > 0 ? 1 : 0; // planned streets are faint until work starts
+        for (const l of z.streets || []) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: l }, properties: { open } });
+      }
+    if (L && state.draw.phase !== "streets") for (const x of L.userStreets || []) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: x.pts }, properties: { open: 0 } });
+    return { type: "FeatureCollection", features };
+  }
+  function drawData() {
+    const d = state.draw;
+    const features = [];
+    if (d.phase === "shape" || d.phase === "confirm") {
+      // like the Catchment Area Viewer: thin rings at 400 / 800 / 1,200 m around every station
+      if (d.rings) for (const f of d.rings) features.push(f);
+      const verts = d.phase === "confirm" ? d.proposal.polygon : d.verts.concat(d.hover ? [d.hover] : []);
+      if (verts.length >= 3) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(verts)] }, properties: { kind: "shape" } });
+      else if (verts.length === 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: verts }, properties: { kind: "shape" } });
+      d.verts.forEach((v) => features.push({ type: "Feature", geometry: { type: "Point", coordinates: v }, properties: { kind: "vertex" } }));
+    }
+    if (d.phase === "protect") {
+      if (state.ledger) for (const z of liveZones(state.ledger)) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(z.polygon)] }, properties: { kind: "zoneEdge" } });
+      for (const a of d.lines) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(a)] }, properties: { kind: "protect" } });
+      const cur = d.verts.concat(d.hover && d.verts.length ? [d.hover] : []);
+      if (cur.length >= 3) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(cur)] }, properties: { kind: "protect" } });
+      else if (cur.length === 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: cur }, properties: { kind: "protect" } });
+      d.verts.forEach((v) => features.push({ type: "Feature", geometry: { type: "Point", coordinates: v }, properties: { kind: "vertex" } }));
+    }
+    if (d.phase === "streets") {
+      if (state.ledger) for (const z of liveZones(state.ledger)) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(z.polygon)] }, properties: { kind: "zoneEdge" } });
+      for (const l of d.lines) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: l }, properties: { kind: "street" } });
+      const cur = d.verts.concat(d.hover && d.verts.length ? [d.hover] : []);
+      if (cur.length >= 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: cur }, properties: { kind: "street" } });
+      d.verts.forEach((v) => features.push({ type: "Feature", geometry: { type: "Point", coordinates: v }, properties: { kind: "vertex" } }));
+    }
+    return { type: "FeatureCollection", features };
+  }
+
+  function layerSpecs() {
+    const c = mapColors();
+    const roadColor = c.roads || c.road || c.street || "#3d6aa6";
+    return [
+      {
+        src: SRC.streets,
+        spec: {
+          id: LYR.streets,
+          type: "line",
+          source: SRC.streets,
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": roadColor,
+            "line-width": ["interpolate", ["exponential", 2], ["zoom"], 12, 0.8, 15, 3.5, 17, 11, 19, 40],
+            "line-opacity": ["match", ["get", "open"], 1, 1, 0.4],
+          },
+        },
+        anchor: true,
+      },
+      {
+        src: SRC.buildings,
+        spec: {
+          id: LYR.buildings,
+          type: "fill-extrusion",
+          source: SRC.buildings,
+          paint: {
+            "fill-extrusion-color": buildingColorExpr(),
+            "fill-extrusion-height": ["*", ["get", "height"], heightMod],
+            "fill-extrusion-base": ["*", ["get", "base"], heightMod],
+            "fill-extrusion-opacity": 1,
+            "fill-extrusion-vertical-gradient": true,
+          },
+        },
+        anchor: true,
+      },
+      { src: SRC.zones, spec: { id: LYR.protectFill, type: "fill", source: SRC.zones, filter: ["==", ["get", "kind"], "protected"], paint: { "fill-color": "#4ade80", "fill-opacity": 0.12 } } },
+      { src: SRC.zones, spec: { id: LYR.zoneLine, type: "line", source: SRC.zones, paint: { "line-color": ["match", ["get", "kind"], "protected", "#4ade80", "#a78bfa"], "line-width": 2, "line-dasharray": [2, 1.5], "line-opacity": 0.9 } } },
+      // (station-site rings removed in 1.0: the panel's station list shows the same thing)
+      { src: SRC.draw, spec: { id: LYR.drawFill, type: "fill", source: SRC.draw, filter: ["in", ["get", "kind"], ["literal", ["shape", "protect"]]], paint: { "fill-color": ["match", ["get", "kind"], "protect", "#4ade80", "#a78bfa"], "fill-opacity": 0.25 } } },
+      {
+        src: SRC.draw,
+        spec: {
+          id: LYR.drawLine,
+          type: "line",
+          source: SRC.draw,
+          filter: ["!=", ["get", "kind"], "vertex"],
+          paint: {
+            "line-color": ["match", ["get", "kind"], "street", "#7dd3fc", "protect", "#4ade80", "zoneEdge", "rgba(167, 139, 250, 0.6)", "r400", "rgb(168, 202, 168)", "r800", "rgba(168, 202, 168, 0.6)", "r1200", "rgba(168, 202, 168, 0.3)", "#a78bfa"],
+            "line-width": ["match", ["get", "kind"], "shape", 2, "protect", 2, "street", 4, 1],
+          },
+        },
+      },
+      {
+        src: SRC.draw,
+        spec: { id: LYR.drawPts, type: "circle", source: SRC.draw, filter: ["==", ["get", "kind"], "vertex"], paint: { "circle-radius": 5, "circle-color": "#ffffff", "circle-stroke-color": "#7c3aed", "circle-stroke-width": 2 } },
+      },
+    ];
+  }
+  // Airport height limits on the map, like an airport's height restriction chart: colour bands
+  // by the tallest building allowed. Each airport is drawn once into an image laid over the map,
+  // so panning and zooming cost nothing; an airport is drawn the first time it comes on screen.
+  const AIR_BANDS = [
+    { max: 15, color: [190, 18, 60], label: "under 15 m" },
+    { max: 44.5, color: [217, 70, 239], label: "15–45 m" },
+    { max: 45.5, color: [59, 130, 246], label: "45 m" },
+    { max: 100, color: [244, 114, 182], label: "45–100 m" },
+    { max: 150.5, color: [34, 197, 94], label: "100–150 m" },
+  ].map((b, i) => Object.assign(b, { key: "b" + i, css: "rgb(" + b.color.join(",") + ")" }));
+  const AIR_FILL_A = 70, AIR_EDGE_A = 220; // alpha of the bands and of their outlines
+  const AIR_MAX_PX = 1600;
+  // shown when asked for, and always while a zone is being drawn
+  const airShown = () => !!(runways.list && runways.list.length && state.settings.showOverlay && (state.settings.showAirport || state.draw.phase === "shape" || state.draw.phase === "confirm"));
+  // runways within 6 km of each other belong to one airport
+  let airGroups = { ver: -1, list: [] };
+  function airportGroups() {
+    if (airGroups.ver === runways.ver) return airGroups.list;
+    const rw = runways.list || [];
+    const parent = rw.map((_, i) => i);
+    const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+    for (let i = 0; i < rw.length; i++) for (let k = i + 1; k < rw.length; k++) if (distM([rw[i].cx, rw[i].cy], [rw[k].cx, rw[k].cy]) < 6000) parent[find(i)] = find(k);
+    const by = new Map();
+    rw.forEach((r, i) => (by.get(find(i)) || by.set(find(i), []).get(find(i))).push(r));
+    const list = [...by.values()].map((m, n) => {
+      const box = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const r of m) {
+        box[0] = Math.min(box[0], r.box[0]); box[1] = Math.min(box[1], r.box[1]);
+        box[2] = Math.max(box[2], r.box[2]); box[3] = Math.max(box[3], r.box[3]);
+      }
+      const c = [m.reduce((a, r) => a + r.cx, 0) / m.length, m.reduce((a, r) => a + r.cy, 0) / m.length];
+      return { id: "tod-airport-" + runways.ver + "-" + n, box, c };
+    });
+    airGroups = { ver: runways.ver, list };
+    return list;
+  }
+  const mercY = (lat) => Math.log(Math.tan(Math.PI / 4 + (lat * RAD) / 2));
+  const mercLat = (y) => (2 * Math.atan(Math.exp(y)) - Math.PI / 2) / RAD;
+  // One airport's bands as RGBA pixels. Rows are even in Web Mercator so the image sits true on the
+  // map. Where two airports' areas overlap, each pixel belongs to the nearer airport (no doubling).
+  function airRaster(g) {
+    const groups = airportGroups();
+    const [W, S, E, N] = g.box;
+    const kx = Math.cos(((S + N) / 2) * RAD);
+    const wM = (E - W) * 111320 * kx, hM = (N - S) * 111320;
+    const px = Math.max(30, Math.max(wM, hM) / AIR_MAX_PX);
+    const w = Math.max(2, Math.round(wM / px)), hgt = Math.max(2, Math.round(hM / px));
+    const rw = runways.list.filter((r) => r.box[0] <= E && r.box[2] >= W && r.box[1] <= N && r.box[3] >= S);
+    const others = groups.filter((o) => o !== g && o.box[0] <= E && o.box[2] >= W && o.box[1] <= N && o.box[3] >= S);
+    const y0 = mercY(N), y1 = mercY(S);
+    const band = new Int8Array(w * hgt).fill(-1);
+    for (let j = 0; j < hgt; j++) {
+      const lat = mercLat(y0 + ((j + 0.5) / hgt) * (y1 - y0));
+      for (let i = 0; i < w; i++) {
+        const q = [W + ((i + 0.5) / w) * (E - W), lat];
+        if (others.length) {
+          const dg = (q[0] - g.c[0]) ** 2 * kx * kx + (q[1] - g.c[1]) ** 2;
+          if (others.some((o) => q[0] >= o.box[0] && q[0] <= o.box[2] && q[1] >= o.box[1] && q[1] <= o.box[3] && (q[0] - o.c[0]) ** 2 * kx * kx + (q[1] - o.c[1]) ** 2 < dg)) continue;
+        }
+        const v = airAt(q, rw);
+        if (v === Infinity) continue;
+        let b = 0;
+        while (b < AIR_BANDS.length && v >= AIR_BANDS[b].max) b++;
+        if (b < AIR_BANDS.length) band[j * w + i] = b;
+      }
+    }
+    const data = new Uint8ClampedArray(w * hgt * 4);
+    for (let j = 0; j < hgt; j++)
+      for (let i = 0; i < w; i++) {
+        const k = j * w + i, b = band[k];
+        if (b < 0) continue;
+        // an outline where the band changes (towards a lower band, or the edge of the limits)
+        const edge = (i > 0 && band[k - 1] !== b && band[k - 1] < b) || (i < w - 1 && band[k + 1] !== b && band[k + 1] < b) || (j > 0 && band[k - w] !== b && band[k - w] < b) || (j < hgt - 1 && band[k + w] !== b && band[k + w] < b);
+        const c = AIR_BANDS[b].color;
+        data[k * 4] = c[0]; data[k * 4 + 1] = c[1]; data[k * 4 + 2] = c[2];
+        data[k * 4 + 3] = edge ? AIR_EDGE_A : AIR_FILL_A;
+      }
+    return { w, h: hgt, data, coords: [[W, N], [E, N], [E, S], [W, S]] };
+  }
+  const airImages = new Map(); // group id -> { url, coords } (null: nothing to draw)
+  function airImage(g) {
+    if (airImages.has(g.id)) return airImages.get(g.id);
+    const doc = typeof document !== "undefined" ? document : null;
+    if (!doc) return null; // no canvas to draw with (not remembered, so it's tried again)
+    let img = null;
+    const r = airRaster(g);
+    if (r.data.some((v, i) => i % 4 === 3 && v)) {
+      const cv = doc.createElement("canvas");
+      cv.width = r.w;
+      cv.height = r.h;
+      const ctx = cv.getContext("2d");
+      if (ctx) {
+        ctx.putImageData(new ImageData(r.data, r.w, r.h), 0, 0);
+        img = { url: cv.toDataURL("image/png"), coords: r.coords };
+      }
+    }
+    airImages.set(g.id, img);
+    return img;
+  }
+  // Shows (or hides) the airport images, drawing any airport on screen that isn't drawn yet.
+  let airBusy = false;
+  function refreshAir() {
+    const map = getMap();
+    if (!map || !runways.list) return;
+    const show = airShown();
+    for (const g of airGroups.list) if (map.getLayer && map.getLayer(g.id)) safe(() => map.setLayoutProperty(g.id, "visibility", show ? "visible" : "none"));
+    if (!show || airBusy) return;
+    const b = safe(() => map.getBounds(), null);
+    if (!b) return;
+    const todo = airportGroups().filter((g) => !(map.getSource && map.getSource(g.id)) && ((g.box[0] <= b.getEast() && g.box[2] >= b.getWest() && g.box[1] <= b.getNorth() && g.box[3] >= b.getSouth())));
+    if (!todo.length) return;
+    airBusy = true;
+    const next = () => {
+      const g = todo.shift();
+      if (!g || !airShown()) return (airBusy = false);
+      const img = airImage(g);
+      if (img && !map.getSource(g.id)) {
+        safe(() => map.addSource(g.id, { type: "image", url: img.url, coordinates: img.coords }));
+        if (map.getSource(g.id)) safe(() => map.addLayer({ id: g.id, type: "raster", source: g.id, paint: { "raster-opacity": 1, "raster-fade-duration": 0, "raster-resampling": "linear" } }, map.getLayer(LYR.buildings) ? LYR.buildings : undefined));
+      }
+      setTimeout(next, 0); // one airport per frame keeps the game responsive
+    };
+    next();
+  }
+  const SOURCE_DATA = { [SRC.streets]: streetsData, [SRC.sites]: sitesData, [SRC.zones]: zonesData, [SRC.buildings]: buildingsData, [SRC.draw]: drawData };
+
+  // Redevelopment layers go right above the game's own buildings so tracks, stations and demand
+  // circles stay on top of them.
+  function buildingAnchor(map) {
+    const layers = safe(() => map.getStyle().layers, []) || [];
+    let last = -1;
+    layers.forEach((l, i) => {
+      if (/building/i.test(l.id) && !String(l.id).startsWith("tod-")) last = i;
+    });
+    return last >= 0 && layers[last + 1] ? layers[last + 1].id : undefined;
+  }
+
+  let layersFresh = false; // re-register once per mod load so style changes apply after an update
+  function refreshMap(updateData) {
+    const map = getMap();
+    if (!map) return;
+    try {
+      let anchor;
+      for (const key of Object.keys(SOURCE_DATA)) if (!map.getSource(key)) api.map.registerSource(key, { type: "geojson", data: SOURCE_DATA[key]() });
+      for (const { src, spec, anchor: wantAnchor } of layerSpecs()) {
+        if (!map.getSource(src)) continue;
+        if (layersFresh && map.getLayer(spec.id)) continue;
+        if (map.getLayer(spec.id)) map.removeLayer(spec.id);
+        if (wantAnchor && anchor === undefined) anchor = buildingAnchor(map);
+        api.map.registerLayer(spec, wantAnchor ? anchor : undefined);
+      }
+      if (map.getLayer(LYR.zoneClear)) map.removeLayer(LYR.zoneClear); // v2.0 drew cleared ground; no longer used
+      layersFresh = true;
+      if (updateData)
+        for (const key of Object.keys(SOURCE_DATA)) {
+          const s = map.getSource(key);
+          if (s && s.setData) s.setData(SOURCE_DATA[key]());
+        }
+      keepAboveShadows();
+      refreshAir(); // also brings the airport images back if the map dropped them
+      if (updateData) {
+        applyHiddenBuildings();
+        scheduleScan(); // also picks up zones laid out while they were off screen
+      }
+      const vis = state.settings.showOverlay ? "visible" : "none";
+      for (const id of [LYR.sites, LYR.zoneLine, LYR.protectFill]) if (map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== vis) map.setLayoutProperty(id, "visibility", vis);
+    } catch (e) {
+      console.warn(TAG + " map update failed", e);
+    }
+  }
+  // ---------------------------------------------------------------- clearing old buildings
+  // The game's own buildings under a new lot are hidden when that lot starts building, the
+  // same way the game hides buildings demolished for tracks (a filter on building ids).
+  const GAME_BUILDINGS = "buildings-3d";
+  // The game flattens its buildings when the camera looks straight down (full height from a
+  // 10° tilt up); ours follow the same rule so they always match.
+  // The game draws its building shadows as a separate layer. If that layer sits above ours it
+  // paints shadow shapes over our towers (they look see-through), so keep ours on top of it.
+  function keepAboveShadows() {
+    const map = getMap();
+    if (!map || !map.getLayer(LYR.buildings)) return;
+    // getStyle() leaves out custom WebGL layers such as the shadow pass, so read the real order
+    const order = safe(() => (map.getLayersOrder ? map.getLayersOrder() : map.style && map.style._order), null);
+    if (!Array.isArray(order)) return;
+    let si = -1;
+    order.forEach((id, i) => {
+      if (/shadow/i.test(id) && !String(id).startsWith("tod-")) si = i;
+    });
+    const bi = order.indexOf(LYR.buildings);
+    if (si < 0 || bi > si) return;
+    const next = order[si + 1];
+    safe(() => (next ? map.moveLayer(LYR.buildings, next) : map.moveLayer(LYR.buildings)), null);
+  }
+  function syncPitch() {
+    const map = getMap();
+    const pitch = safe(() => map.getPitch(), 60);
+    const m = pitch < 1 ? 0 : pitch > 10 ? 1 : pitch / 10;
+    if (m === heightMod) return;
+    heightMod = m;
+    safe(() => {
+      if (!map.getLayer(LYR.buildings)) return;
+      map.setPaintProperty(LYR.buildings, "fill-extrusion-height", ["*", ["get", "height"], m]);
+      map.setPaintProperty(LYR.buildings, "fill-extrusion-base", ["*", ["get", "base"], m]);
+    }, null);
+  }
+  const covered = new Map(); // zone id -> Map(building id -> index of the first lot over it)
+  let hiddenKey = "", ourFilter = null, scanTimer = null;
+  function scheduleScan(ms) {
+    clearTimeout(scanTimer);
+    scanTimer = setTimeout(scanGameBuildings, ms == null ? 800 : ms);
+  }
+  function scanGameBuildings() {
+    const map = getMap();
+    const L = state.ledger;
+    if (!map || !L || typeof map.querySourceFeatures !== "function") return;
+    const zones = liveZones(L).filter((z) => z.towers && z.towers.length);
+    if (!zones.length) return;
+    const feats = safe(() => map.querySourceFeatures("general-tiles", { sourceLayer: "buildings" }), []) || [];
+    if (!feats.length) return;
+    const CELL = 0.0005;
+    for (const z of zones) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      const grid = new Map();
+      const rings = z.towers.map((t) => t.ring);
+      (z.legacy || []).forEach((o) => rings.push(o.ring));
+      const nOwn = z.towers.length;
+      const idx = (i) => (i < nOwn ? i : -1 - (i - nOwn)); // old buildings get negative indices
+      rings.map((ring) => ({ ring })).forEach((t, i) => {
+        let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+        for (const q of t.ring) {
+          a = Math.min(a, q[0]); c = Math.max(c, q[0]);
+          b = Math.min(b, q[1]); d = Math.max(d, q[1]);
+        }
+        minX = Math.min(minX, a); maxX = Math.max(maxX, c); minY = Math.min(minY, b); maxY = Math.max(maxY, d);
+        for (let x = Math.floor(a / CELL); x <= Math.floor(c / CELL); x++) for (let y = Math.floor(b / CELL); y <= Math.floor(d / CELL); y++) {
+          const k = x + ":" + y;
+          (grid.get(k) || grid.set(k, []).get(k)).push(idx(i));
+        }
+      });
+      const cov = covered.get(z.id) || new Map();
+      for (const f of feats) {
+        const id = f.properties && f.properties.id;
+        const g = f.geometry;
+        if (id == null || !g) continue;
+        const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+        for (const pg of polys) {
+          const ring = pg[0];
+          if (!ring || !ring.length) continue;
+          const q0 = ring[0];
+          if (q0[0] < minX - 0.002 || q0[0] > maxX + 0.002 || q0[1] < minY - 0.002 || q0[1] > maxY + 0.002) continue;
+          // a building is cleared when any corner of it, or its middle, falls on a lot
+          let cx = 0, cy = 0;
+          for (const q of ring) { cx += q[0]; cy += q[1]; }
+          const pts = ring.concat([[cx / ring.length, cy / ring.length]]);
+          let best = cov.has(id) ? cov.get(id) : Infinity;
+          for (const q of pts) for (const i of grid.get(Math.floor(q[0] / CELL) + ":" + Math.floor(q[1] / CELL)) || []) if (i < best && pointInPolygon(q, i < 0 ? rings[nOwn - 1 - i] : rings[i])) best = i;
+          if (best !== Infinity) cov.set(id, best);
+        }
+      }
+      covered.set(z.id, cov);
+    }
+    applyHiddenBuildings();
+  }
+  function applyHiddenBuildings() {
+    const map = getMap();
+    const L = state.ledger;
+    if (!map || !safe(() => map.getLayer(GAME_BUILDINGS), null)) return;
+    const t = nowT();
+    const ids = [];
+    if (L)
+      for (const z of liveZones(L)) {
+        const cov = covered.get(z.id);
+        if (!cov || !z.towers) continue;
+        const p = newLotFrac(z, t);
+        const n = Math.max(1, z.towers.length);
+        for (const [id, i] of cov) if (i < 0 || p > (i / n) * 0.85) ids.push(id); // under a kept old building, or the lot over it has started
+      }
+    for (const [zid] of covered) if (!L || !L.zones[zid] || L.zones[zid].mergedInto) covered.delete(zid);
+    const key = ids.length + ":" + ids.slice(0, 50).join(",") + ":" + ids.slice(-50).join(",");
+    const current = safe(() => map.getFilter(GAME_BUILDINGS), null) || null;
+    const prev = ourFilter && JSON.stringify(ourFilter);
+    // keep whatever the game has set (demolished buildings), minus our previous part
+    let gamePart = current;
+    if (prev && current) {
+      if (JSON.stringify(current) === prev) gamePart = null;
+      else if (Array.isArray(current) && current[0] === "all") {
+        const rest = current.slice(1).filter((c) => JSON.stringify(c) !== prev);
+        gamePart = rest.length === 0 ? null : rest.length === 1 ? rest[0] : ["all"].concat(rest);
+      }
+    }
+    if (key === hiddenKey && (!ourFilter || (current && JSON.stringify(current).includes(prev)))) return;
+    hiddenKey = key;
+    ourFilter = ids.length ? ["!", ["in", ["get", "id"], ["literal", ids]]] : null;
+    // tell the game too, so its own filter updates keep ours
+    safe(() => api.map.setLayerOverride({ layerId: GAME_BUILDINGS, filter: ourFilter || ["boolean", true] }), null);
+    const next = ourFilter && gamePart ? ["all", ourFilter, gamePart] : ourFilter || gamePart;
+    safe(() => map.setFilter(GAME_BUILDINGS, next), null);
+  }
+  function refreshDrawLayer() {
+    const map = getMap();
+    const s = map && safe(() => map.getSource(SRC.draw), null);
+    if (s && s.setData) s.setData(drawData());
+    else refreshMap(true);
+  }
+
+  // ---------------------------------------------------------------- settings
+  // Tuning that players don't change: the Release build always uses the defaults.
+  const TUNING_SETTINGS = ["enabled", "organic", "intensity", "pace", "cycleDays", "cityGrowth", "relocate", "nearGrowth", "nearCap", "gamePace"];
+  async function loadSettings() {
+    try {
+      const saved = await store.get("settings", null);
+      if (saved && typeof saved === "object") {
+        state.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+        if (!DEV) for (const k of TUNING_SETTINGS) state.settings[k] = DEFAULT_SETTINGS[k];
+        if (!saved.dailyDefault) {
+          // 3.5 switched to daily cycles; move existing setups over once
+          state.settings.cycleDays = 1;
+          state.settings.dailyDefault = true;
+          store.set("settings", state.settings).catch(() => {});
+        }
+      }
+    } catch (e) {
+      /* defaults */
+    }
+    emit();
+    refreshMap(true);
+  }
+  // Changing Game Pace keeps every zone's progress where it is and runs the rest at the new speed.
+  function rebasePace(oldPace, newPace) {
+    const L = state.ledger;
+    if (!L || oldPace === newPace) return;
+    const t = nowT();
+    for (const z of liveZones(L)) {
+      if (z.model === "build") {
+        const age = (t - z.buildStartT) / DAY;
+        const oldDemo = demoDays(z, oldPace);
+        if (age < oldDemo) z.buildStartT = t - (age / oldDemo) * demoDays(z, newPace) * DAY;
+        else {
+          const progress = clamp((age - oldDemo) / conDays(z, oldPace), 0, 1); // same % built, new speed for the rest
+          z.buildStartT = t - (demoDays(z, newPace) + progress * conDays(z, newPace)) * DAY;
+        }
+      } else {
+        const start = z.planT || z.createdT;
+        const age = (t - start) / DAY;
+        const oldP = permitDays(z, oldPace);
+        if (age < oldP) z.planT = t - (age / oldP) * permitDays(z, newPace) * DAY;
+      }
+    }
+    saveLedger();
+  }
+  function setSetting(key, value) {
+    if (key === "gamePace") rebasePace(gamePace(), clamp(Number(value) || 1, 0.25, 8));
+    state.settings = Object.assign({}, state.settings, { [key]: value });
+    store.set("settings", state.settings).catch(() => {});
+    emit();
+    if (["showOverlay", "showAirport", "intensity", "organic", "gamePace"].includes(key)) refreshMap(true);
+    if (key === "buildingStyle") {
+      const map = getMap();
+      safe(() => map && map.getLayer(LYR.buildings) && map.setPaintProperty(LYR.buildings, "fill-extrusion-color", buildingColorExpr()), null);
+    }
+  }
+
+  // @dev-start
+  // Testing: take everything the mod added back out of this game: added people, relocations,
+  // its demand points, zones, streets and buildings. Money is not touched.
+  let wipeAsk = false;
+  function wipeTod() {
+    const L = state.ledger;
+    if (!L || !state.ready) return { ok: false };
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    const has = (id) => !demand || demand.popsMap.has(id);
+    const ids = applied.popIds.filter(has);
+    let removed = 0;
+    for (let i = 0; i < ids.length; i += 20000) {
+      const res = safe(() => demandApi.removePops(ids.slice(i, i + 20000)), null);
+      if (res && res.success !== false) removed += Math.min(20000, ids.length - i);
+    }
+    const back = [];
+    for (const [key, orig] of applied.moves) {
+      const [id, end] = key.split("|");
+      if (!has(id) || !orig) continue;
+      back.push(end === "j" ? { id, jobId: orig } : { id, residenceId: orig });
+    }
+    if (back.length) safe(() => demandApi.updatePops(back), null);
+    // the mod's own demand points (station growth points and extra zone points)
+    const pts = new Set();
+    for (const b of L.batches) for (const e of b.pops) for (const pid of [e[0], e[1]]) if (siteIdOf(pid)) pts.add(pid);
+    for (const z of Object.values(L.zones)) for (const x of z.extraPoints || []) pts.add(x.id);
+    for (const pid of pts) if (!demand || demand.points.has(pid)) safe(() => demandApi.removeDemandPoint(pid), null);
+    applied.popIds = [];
+    applied.moves = new Map();
+    covered.clear();
+    state.ledger = newLedger(state.sessionId);
+    syncSites(operatingStations(), nowT());
+    recomputeTotals(state.ledger);
+    saveLedger();
+    if (state.draw.phase !== "idle") cancelDrawing();
+    wipeAsk = false;
+    applyHiddenBuildings();
+    emit();
+    refreshMap(true);
+    notify("TOD wiped: " + fmt(removed) + " added commuter groups removed, " + fmt(back.length) + " relocations undone, zones, streets and buildings cleared.");
+    return { ok: true, removed, restored: back.length, points: pts.size };
+  }
+  // @dev-end
+
+  // ---------------------------------------------------------------- panel UI (styled like the Catchment Area Viewer)
+  const Btn = UI.Button || "button";
+  const ACTIVE = { backgroundColor: "rgb(233, 233, 233)", color: "rgb(17, 17, 17)" };
+  const INACTIVE = { backgroundColor: "rgb(53, 53, 53)", color: "rgb(220, 220, 220)" };
+  const Label = (text) => h("p", { className: "text-sm text-muted-foreground" }, text);
+  const Small = (text) => h("p", { className: "text-xs text-muted-foreground" }, text);
+
+  // A full-width button: light when selected / primary, dark otherwise.
+  function Opt(props) {
+    return h(Btn, { style: Object.assign({}, props.active ? ACTIVE : INACTIVE, props.disabled ? { opacity: 0.35 } : null), className: "w-full " + (props.className || ""), disabled: props.disabled, title: props.title, onClick: props.onClick }, props.children);
+  }
+  function Choice(props) {
+    const cols = props.options.length >= 5 ? "grid grid-cols-3 gap-2" : props.options.length >= 4 ? "grid grid-cols-2 gap-2" : props.options.length >= 3 ? "grid grid-cols-3 gap-2" : props.options.length === 2 ? "grid grid-cols-2 gap-2" : "flex flex-col gap-2";
+    return h(
+      "div",
+      { className: "flex flex-col gap-2" },
+      props.label ? Label(props.label) : null,
+      h("div", { className: props.stack ? "flex flex-col gap-2" : cols }, props.options.map((o) => h(Opt, { key: String(o.value), active: o.value === props.value, disabled: o.disabled, title: o.title, onClick: () => props.onChange(o.value) }, o.label)))
+    );
+  }
+  // colour key for the airport height map
+  function AirLegend() {
+    return h(
+      "div",
+      { className: "flex flex-col gap-1" },
+      Small("Tallest building allowed near airports. Buildings stay under it on their own."),
+      h(
+        "div",
+        { className: "flex flex-wrap gap-x-3 gap-y-1" },
+        AIR_BANDS.map((bd) =>
+          h("span", { key: bd.key, className: "text-xs text-muted-foreground whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: 4 } }, h("span", { style: { width: 10, height: 10, borderRadius: 2, background: bd.css, opacity: 0.8, display: "inline-block" } }), bd.label)
+        )
+      )
+    );
+  }
+  function OnOff(props) {
+    return h(Opt, { active: !!props.value, onClick: () => props.onChange(!props.value) }, props.label + ": " + (props.value ? "On" : "Off"));
+  }
+  function SliderRow(props) {
+    return h(
+      "div",
+      { className: "flex flex-col gap-2" },
+      UI.Slider
+        ? h(UI.Slider, { value: [props.value], min: props.min, max: props.max, step: props.step, onValueChange: (v) => props.onChange(v[0]) })
+        : h("input", { type: "range", min: props.min, max: props.max, step: props.step, value: props.value, onChange: (e) => props.onChange(Number(e.target.value)) }),
+      Label(props.label)
+    );
+  }
+  const openLists = { zones: true, sites: false }; // remembered while the game runs
+  function Expander(props) {
+    const [open, setOpen] = React.useState(openLists[props.id] !== undefined ? openLists[props.id] : props.defaultOpen !== false);
+    const toggle = () => {
+      openLists[props.id] = !open;
+      setOpen(!open);
+    };
+    return h(
+      "div",
+      { className: "flex flex-col gap-2" },
+      h(Opt, { onClick: toggle }, (open ? "\u25BE Hide " : "\u25B8 Show ") + props.title),
+      open ? h("div", { className: "flex flex-col gap-2" }, props.children) : null
+    );
+  }
+  const Section = (text) => h("p", { className: "text-sm font-semibold" }, text);
+  function Stat(label, value) {
+    return h("div", { className: "flex flex-col rounded border px-2 py-1" }, h("span", { className: "text-xs text-muted-foreground" }, label), h("span", { className: "text-sm font-medium" }, value));
+  }
+  function Stats(items) {
+    const list = items.filter(Boolean);
+    return h("div", { style: { display: "grid", gap: "0.5rem", gridTemplateColumns: "repeat(" + Math.min(4, list.length) + ", minmax(0, 1fr))" } }, list.map((it, i) => h(React.Fragment, { key: i }, Stat(it[0], it[1]))));
+  }
+  function Divider() {
+    return h("hr", { className: "border-muted my-1" });
+  }
+  function flyTo(loc) {
+    const map = getMap();
+    if (!map || typeof map.flyTo !== "function") return;
+    safe(() => map.flyTo({ center: loc, zoom: Math.max(14, safe(() => map.getZoom(), 14)), duration: 1200 }));
+  }
+
+  function DrawControls() {
+    const d = state.draw;
+    if (d.phase === "idle")
+      return h(
+        "div",
+        { className: "flex flex-col gap-2" },
+        h(
+          "div",
+          { className: "grid grid-cols-3 gap-2" },
+          h(Opt, { active: true, disabled: !state.ready, onClick: startDrawing }, "Draw Zone"),
+          h(Opt, { active: true, disabled: !state.ready, onClick: () => startStreets(null) }, "Draw Streets" + (cityList("userStreets").length ? " (" + cityList("userStreets").length + ")" : "")),
+          h(Opt, { active: true, disabled: !state.ready, onClick: () => startProtect(null) }, "Protect Areas" + (cityList("protected").length ? " (" + cityList("protected").length + ")" : ""))
+        ),
+        // the map layers, and (only while they're shown) the airport colours
+        h(
+          "div",
+          { className: state.settings.showOverlay && runways.list && runways.list.length ? "grid grid-cols-2 gap-2" : "flex flex-col gap-2" },
+          h(OnOff, { label: "TOD on Map", value: state.settings.showOverlay, onChange: (v) => setSetting("showOverlay", v) }),
+          state.settings.showOverlay && runways.list && runways.list.length ? h(Opt, { active: !!state.settings.showAirport, onClick: () => setSetting("showAirport", !state.settings.showAirport) }, (state.settings.showAirport ? "Hide" : "Show") + " Airport Heights") : null
+        ),
+        airShown() ? h(AirLegend) : null
+      );
+    if (d.phase === "streets") {
+      return h(
+        "div",
+        { className: "flex flex-col gap-2" },
+        h("p", { className: "text-sm" }, "Draw Streets"),
+        Label("Draw anywhere, inside a zone or where you plan one. Click to lay out a street; double-click to end it and start another. Right-click or Backspace removes the last point. Open land in a zone without your streets still gets a grid, and zones they cross are laid out again. (" + d.lines.length + " streets" + (d.verts.length ? ", drawing one with " + d.verts.length + " points" : "") + ")"),
+        h(Opt, { active: true, onClick: saveStreets }, "Save Streets"),
+        h("div", { className: "grid grid-cols-3 gap-2" }, h(Opt, { disabled: d.verts.length < 2, onClick: finishStreet }, "End Street"), h(Opt, { disabled: !d.verts.length && !d.lines.length, onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Cancel")),
+        d.lines.length ? h(Opt, { onClick: () => setDraw({ lines: [], verts: [] }) }, "Remove My Streets") : null
+      );
+    }
+    if (d.phase === "protect") {
+      return h(
+        "div",
+        { className: "flex flex-col gap-2" },
+        h("p", { className: "text-sm" }, "Protect Areas"),
+        Label("Outline parks or historic blocks to keep as they are, anywhere: click around one, double-click to close it, then outline the next. No zone builds there and growth skips them; zones over them get less room to match. Right-click or Backspace removes the last point. (" + d.lines.length + " areas" + (d.verts.length ? ", outlining one with " + d.verts.length + " points" : "") + ")"),
+        h(Opt, { active: true, onClick: saveProtected }, "Save Protected Areas"),
+        h("div", { className: "grid grid-cols-3 gap-2" }, h(Opt, { disabled: d.verts.length < 3, onClick: finishArea }, "Close Area"), h(Opt, { disabled: !d.verts.length && !d.lines.length, onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Cancel")),
+        d.lines.length ? h(Opt, { onClick: () => setDraw({ lines: [], verts: [] }) }, "Remove All Protected Areas") : null
+      );
+    }
+    if (d.phase === "shape")
+      return h(
+        "div",
+        { className: "flex flex-col gap-2" },
+        Label("Click points to outline the zone. It has to reach within 800 m of a station; rings show 400, 800 and 1,200 m. Right-click or Backspace removes the last point. Double-click or press Finish. (" + d.verts.length + " points)"),
+        h(Opt, { active: true, disabled: d.verts.length < 3, onClick: finishShape }, "Finish"),
+        airShown() ? h(AirLegend) : null,
+        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: !d.verts.length, onClick: () => setDraw({ verts: d.verts.slice(0, -1) }) }, "Undo Point"), h(Opt, { onClick: cancelDrawing }, "Cancel"))
+      );
+    const p = d.proposal;
+    const cost = proposalCost(p);
+    const update = (patch) => {
+      const np = Object.assign({}, p, patch);
+      if (!densityAllowed(np.density, np.model, np.lines, np.heightCap)) np.density = densityAllowed("high", np.model, np.lines, np.heightCap) ? "high" : "mid";
+      if (np.density === "district" && np.type === "housing") np.type = "mixed";
+      np.openCap = Math.max(TUNING.ZONE_MIN_CAPACITY, round100(zoneCapacity(np.density, np.effArea, np.lines, np.cityPeople) * airFactor(np, np.density, np.maxHeight)));
+      np.capacity = Math.max(TUNING.ZONE_MIN_CAPACITY, round100(np.openCap * (1 - (np.protectFrac || 0))));
+      setDraw({ proposal: np });
+    };
+    const pct = (a) => Math.round((100 * a) / p.areaM2);
+    const hub = hubOf(p.lines);
+    const dkeys = Object.keys(DENSITIES).filter((k) => k !== "district" || (p.lines >= 3 && !p.heightCap));
+    return h(
+      "div",
+      { className: "flex flex-col gap-2" },
+      h("p", { className: "text-sm" }, (p.station.name || "Station") + (p.density === "district" ? " District" : " TOD")),
+      Small(
+        "Reaches " + p.stationNames.length + " station" + (p.stationNames.length === 1 ? "" : "s") + " (" + p.stationNames.slice(0, 4).join(", ") + (p.stationNames.length > 4 ? "…" : "") + ") on " + p.lines + " line" + (p.lines === 1 ? "" : "s") +
+          ". Hub score: building pace ×" + hub.pace + ", capacity ×" + hub.cap + "."
+      ),
+      Small(TIERS.map((tr, i) => pct(p.tierArea[i]) + "% " + tr.label).join(" · ") + (p.tierArea[3] - p.airportArea > 1 ? " · " + pct(p.tierArea[3] - p.airportArea) + "% beyond 1,200 m (adds nothing)" : "")),
+      p.airportArea > 1 || p.heightCap || p.airMin != null
+        ? Small(
+            (p.airportArea > 1 ? pct(p.airportArea) + "% is airport land, which stays as it is. " : "") +
+              (p.heightCap ? "Within " + AIRPORT_LIMIT_M / 1000 + " km of an airport: buildings are capped at " + p.heightCap + " m, so no High-Rise or District." : "") +
+              (p.airMin != null
+                ? "Under the airport's height limits: buildings here can reach " + (p.airMin === p.airMax ? p.airMax + " m" : Math.max(0, p.airMin) + "–" + p.airMax + " m") + " (coloured on the map) and stay under them on their own" +
+                  (airFactor(p, p.density, p.maxHeight) < limitFactor(p.density, p.maxHeight) - 0.005 ? ", so room is ×" + (airFactor(p, p.density, p.maxHeight) / limitFactor(p.density, p.maxHeight)).toFixed(2) + "." : ".")
+                : "")
+          )
+        : null,
+      Small((p.areaM2 / 10000).toFixed(1) + " ha · today " + fmt(p.existingR) + " residents, " + fmt(p.existingJ) + " jobs · room for about +" + fmt(p.capacity) + " people when built"),
+      h(Choice, {
+        label: "Density",
+        value: p.density,
+        options: dkeys.map((k) => ({
+          value: k,
+          label: DENSITIES[k].label,
+          disabled: !densityAllowed(k, p.model, p.lines, p.heightCap),
+          title: densityAllowed(k, p.model, p.lines, p.heightCap) ? undefined : p.heightCap ? "Airport height limit: " + p.heightCap + " m" : "Developers won't build towers here: needs 2+ lines. Fund it to build anyway.",
+        })),
+        onChange: (v) => update({ density: v }),
+      }),
+      Small(
+        DENSITIES[p.density].blurb + ". Adds " + (zoneShare(p.density, p.effArea, p.lines) * 100).toFixed(2) + "% of the city's population (" + fmt(p.capacity) + "), from the land near stations, the hub score and the " + state.settings.cityGrowth + "%/yr growth rate." +
+          (p.model === "rezone" && p.lines < 2 ? " High-Rise needs 2+ lines when rezoning; funding can force it." : "") +
+          (p.lines < 3 ? " Districts need 3+ lines (or merge nearby zones covering 2+)." : "")
+      ),
+      p.density === "high" || p.density === "district"
+        ? h(Choice, { label: "Height limit" + (p.maxHeight ? " (capacity ×" + limitFactor(p.density, p.maxHeight).toFixed(2) + ")" : ""), value: p.maxHeight || null, options: limitOptions(p.density), onChange: (v) => update({ maxHeight: v }) })
+        : null,
+      h(Choice, { label: "Mix", value: p.type, options: Object.keys(ZONE_TYPES).map((k) => ({ value: k, label: ZONE_TYPES[k].label, disabled: p.density === "district" && k === "housing" })), onChange: (v) => update({ type: v }) }),
+      h(Choice, {
+        label: "How it gets built",
+        stack: true,
+        value: p.model,
+        options: [
+          { value: "rezone", label: "Rezone (US style)" },
+          { value: "build", label: "Fund It (Hong Kong style)" },
+        ],
+        onChange: (v) => update({ model: v }),
+      }),
+      Small(
+        p.model === "rezone"
+          ? money(cost) + " in planning fees. " + (p.density === "district" ? "A " : "Developers break ground after ") + permitDays(p) + (p.density === "district" ? "-day master plan, then phased building" : " days") + " at a pace set by ridership, city growth and the hub score. No direct income: private developers keep the rents, you earn from the extra riders' fares."
+          : money(cost) + " up front. " + demoDays(p) + " days of demolition, then about " + conDays(p) + " days of construction" + (p.density === "district" ? " in 3 phases" : "") + ((p.lines || 1) <= 1 && p.density === "high" ? ". Towers away from a hub cost 30% more and fill slower" : "") + ". Rents earn ~" + money(p.capacity * TUNING.HK_INCOME_PER_PERSON_YEAR * (p.density === "district" ? 1.5 : 1)) + "/yr when full."
+      ),
+      h(
+        Opt,
+        {
+          active: true,
+          onClick: () => {
+            const r = createZone(p);
+            if (r.ok) cancelDrawing();
+            else notify(r.error, "error");
+          },
+        },
+        "Create Zone (" + money(cost) + ")"
+      ),
+      h(Opt, { onClick: cancelDrawing }, "Cancel")
+    );
+  }
+
+  function ZoneRow(props) {
+    const z = props.zone;
+    const t = props.now;
+    const stage = zoneStage(z, t);
+    const built = zoneBuiltNow(z, t);
+    const occ = z.occR + z.occJ;
+    const canFund = z.model === "rezone" && built < z.capacity;
+    const mi = mergeInfo(z);
+    const accel = accelInfo(z, t);
+    // the card folds down to its header, status and progress bar; opening it also shows the zone on the map
+    const key = "card-" + z.id;
+    const [open, setOpen] = React.useState(openLists[key] !== undefined ? openLists[key] : false);
+    const toggle = () => {
+      openLists[key] = !open;
+      setOpen(!open);
+      if (!open) flyTo(z.center);
+    };
+    const summary = [
+      h(
+        "div",
+        { key: "head", className: "flex justify-between gap-2 cursor-pointer", title: open ? "Hide details" : "Show details and fly to the zone", onClick: toggle },
+        h("span", { className: "text-sm truncate" }, (open ? "\u25BE " : "\u25B8 ") + z.name),
+        h("span", { className: "text-xs text-muted-foreground whitespace-nowrap" }, (z.model === "build" ? "Funded · " : "Rezoned · ") + (DENSITIES[z.density] || DENSITIES.high).label + " · " + (ZONE_TYPES[z.type] || ZONE_TYPES.mixed).label + " · " + (z.lines || 1) + (z.lines > 1 ? " lines" : " line"))
+      ),
+      h(React.Fragment, { key: "stage" }, Small(stage.text + (built > 0 ? " · " + Math.round((100 * occ) / built) + "% occupied" : ""))),
+      UI.Progress ? h(UI.Progress, { key: "bar", value: Math.round((100 * built) / z.capacity), className: "h-1" }) : null,
+    ];
+    if (!open) return h("div", { className: "flex flex-col gap-2 rounded border p-2 shrink-0" }, ...summary);
+    return h(
+      "div",
+      { className: "flex flex-col gap-2 rounded border p-2 shrink-0" },
+      ...summary,
+      Small("+" + fmt(z.occR) + " residents · +" + fmt(z.occJ) + " jobs of " + fmt(z.capacity) + " · " + money(zoneIncomeYear(z)) + "/yr · spent " + money(z.spent || 0)),
+      // @dev-start
+      h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { onClick: () => advanceZone(z.id, 14) }, "Skip 2 Weeks"), h(Opt, { onClick: () => completeZone(z.id) }, "Finish Now")),
+      // @dev-end
+      accel ? h(Opt, { onClick: () => accelerateZone(z.id) }, "Accelerate 2 Weeks: " + accel.label + " (" + money(accel.cost) + ")") : null,
+      canFund ? h(Opt, { onClick: () => fundZone(z.id) }, "Fund Construction (" + money(zoneFundCost(z, t)) + ")") : null,
+      mi && mi.ok ? h(Opt, { onClick: () => mergeZones(z.id) }, "Merge " + mi.group.length + " Nearby Zones into a District (" + (mi.cost > 0 ? money(mi.cost) : "free") + ")") : null,
+      h(
+        "div",
+        { className: "grid grid-cols-2 gap-2" },
+        h(Opt, { disabled: state.draw.phase !== "idle", onClick: () => startStreets(z.id) }, (zoneUserStreets(z).length ? "Edit Streets (" + zoneUserStreets(z).length + ")" : "Draw Streets") + (z.streets && z.streets.length ? " · " + z.streets.length + " new" : "")),
+        h(Opt, { disabled: state.draw.phase !== "idle", onClick: () => startProtect(z.id) }, zoneProtected(z).length ? "Protected Areas (" + zoneProtected(z).length + ")" : "Protect Areas")
+      ),
+      h(
+        Expander,
+        { id: "zone-" + z.id, title: "options", defaultOpen: false },
+        z.density === "high" || z.density === "district"
+          ? h(Choice, { label: "Height limit" + (z.model === "build" ? " (raising it costs, lowering refunds unbuilt space)" : ""), value: z.maxHeight || null, options: limitOptions(z.density), onChange: (v) => setZoneMaxHeight(z.id, v) })
+          : null,
+        mi && !mi.ok ? Small(mi.group.length + " zones are within 400 m of each other. " + (mi.an.heightCap ? "They can't become a District: it would be within " + AIRPORT_LIMIT_M / 1000 + " km of an airport." : "A District needs 2+ lines in the combined area (now " + mi.an.lines + ").")) : null,
+        built < z.capacity ? h(Opt, { onClick: () => stopZone(z.id) }, "Stop Development") : null
+      )
+    );
+  }
+
+  function SiteRow(props) {
+    const site = props.site;
+    const t = props.now;
+    const pct = Math.min(100, Math.round(((site.residents + site.jobs) / sitePotential(site)) * 100));
+    const st = siteStatus(site, t);
+    let status = { planning: "planning", building: pct + "% built", built: "built out", idle: "no service" }[st];
+    if (st === "planning") status = "planning, " + Math.max(1, Math.ceil(TUNING.PLANNING_DAYS - (t - site.openedT) / DAY)) + "d left";
+    return h(
+      "div",
+      { className: "flex justify-between gap-2 px-1 py-1 rounded cursor-pointer hover:bg-muted", title: "Show on map", onClick: () => flyTo(site.location) },
+      h("span", { className: "text-sm truncate" }, site.name),
+      h("span", { className: "text-xs text-muted-foreground whitespace-nowrap" }, "+" + fmt(site.residents + site.jobs) + " · " + status)
+    );
+  }
+
+  // If drawing the panel ever fails, show a short note and a retry button instead of breaking the
+  // game's interface.
+  const Boundary =
+    React.Component &&
+    class extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { err: null };
+      }
+      static getDerivedStateFromError(err) {
+        return { err };
+      }
+      componentDidCatch(err) {
+        report("panel", err);
+      }
+      render() {
+        if (!this.state.err) return this.props.children;
+        return h("div", { className: "flex flex-col gap-2 p-3" }, Small("Ultimate TOD hit a problem drawing this panel. Your game and zones are fine."), h(Opt, { active: true, onClick: () => this.setState({ err: null }) }, "Try Again"));
+      }
+    };
+  function SafePanel() {
+    return Boundary ? h(Boundary, null, h(Panel)) : h(Panel);
+  }
+  function Panel() {
+    useTodState();
+    const s = state.settings;
+    const L = state.ledger;
+    if (!L || !state.ready) return h("div", { className: "flex flex-col gap-3 p-3" }, Label("Start or load a game to plan development around your stations."));
+    const t = nowT();
+    const zones = liveZones(L).sort((a, b) => b.createdT - a.createdT);
+    const sites = Object.values(L.sites);
+    let todR = 0, todJ = 0, income = 0;
+    for (const z of zones) {
+      todR += z.occR;
+      todJ += z.occJ;
+      income += zoneIncomeYear(z);
+    }
+    if (s.organic)
+      for (const x of sites) {
+        todR += x.residents;
+        todJ += x.jobs;
+      }
+    const nextIn = Math.max(0, Math.ceil((L.lastCycleT + s.cycleDays * DAY - t) / DAY));
+    const lc = state.lastCycle;
+    const status = state.blocked
+      ? "Paused: the game blocks population changes during challenges."
+      : !s.enabled
+        ? "Development is paused (see Advanced)."
+        : "Next development cycle in " + nextIn + " day" + (nextIn === 1 ? "" : "s") + (lc && !lc.note ? ". Last one: +" + fmt(lc.residents) + " residents, +" + fmt(lc.jobs) + " jobs near stations." : ".");
+    const siteList = sites.slice().sort((a, b) => b.residents + b.jobs - (a.residents + a.jobs) || String(a.name).localeCompare(String(b.name)));
+    const tr = state.tiers;
+    const pace = gamePace();
+
+    return h(
+      "div",
+      // the whole panel scrolls; its contents keep their natural height
+      { style: { height: "100%", maxHeight: "calc(100vh - 140px)", overflowY: "auto", overscrollBehavior: "contain" } },
+      h(
+        "div",
+        { className: "flex flex-col gap-3 p-3 [&>*]:shrink-0", style: { minHeight: "min-content" } },
+        h(DrawControls, null),
+        Divider(),
+        Stats([["Residents", "+" + fmt(todR)], ["Jobs", "+" + fmt(todJ)], ["Moved in", fmt(L.moved || 0)], income > 0 ? ["Rent", money(income) + "/yr"] : null]),
+        Small(status),
+        Divider(),
+        Section("TOD Zones" + (zones.length ? " (" + zones.length + ")" : "")),
+        zones.length ? h(Expander, { id: "zones", title: "zones" }, zones.map((z) => h(ZoneRow, { key: z.id, zone: z, now: t }))) : null,
+        Divider(),
+        Section("City Growth"),
+        tr ? Stats([["Near stations", tr.near.toFixed(1) + "%/yr"], ["No transit", tr.far.toFixed(2) + "%/yr"], ["People near a station", Math.round(tr.share * 100) + "%"]]) : null,
+        // @dev-start
+        h(SliderRow, { label: "City growth: " + s.cityGrowth + "% per year" + (pace !== 1 ? " (×" + pace + " pace)" : ""), value: s.cityGrowth, min: 0, max: 5, step: 0.25, onChange: (v) => setSetting("cityGrowth", v) }),
+        // @dev-end
+        Small("Most growth lands near stations. TOD zones add more on top as they lease up."),
+        // @dev-start
+        Divider(),
+        Section("Game Pace"),
+        h(Choice, { value: s.gamePace || 1, options: GAME_PACES, onChange: (v) => setSetting("gamePace", v) }),
+        Small((pace === 1 ? "Realistic speed" : "Everything runs " + pace + "× faster") + ": funded zones take ~" + (demoDays({}) + conDays({})) + " days, rezoning permits " + permitDays({}) + " days."),
+        Divider(),
+        Section("Organic Growth"),
+        h(OnOff, { label: "Stations attract development", value: s.organic, onChange: (v) => setSetting("organic", v) }),
+        s.organic ? h(SliderRow, { label: "Intensity: " + s.intensity + "× (about " + fmt(TUNING.BASE_POTENTIAL * s.intensity) + " people per single-line station)", value: s.intensity, min: 0.25, max: 3, step: 0.25, onChange: (v) => setSetting("intensity", v) }) : null,
+        s.organic ? h(Choice, { label: "Speed", value: s.pace, options: [{ value: "slow", label: "Slow" }, { value: "normal", label: "Normal" }, { value: "fast", label: "Fast" }], onChange: (v) => setSetting("pace", v) }) : null,
+        // @dev-end
+        s.organic && siteList.length ? h(Expander, { id: "sites", title: "stations attracting development (" + siteList.length + ")" }, siteList.map((site) => h(SiteRow, { key: site.id, site, now: t }))) : null,
+        Divider(),
+        Section("Display"),
+        h(OnOff, { label: "Weekly growth pop-ups", value: s.notify, onChange: (v) => setSetting("notify", v) }),
+        h(Choice, { label: "New buildings", value: s.buildingStyle, options: Object.keys(BUILDING_STYLES).map((k) => ({ value: k, label: BUILDING_STYLES[k].label })), onChange: (v) => setSetting("buildingStyle", v) }),
+        // @dev-start
+        Divider(),
+        Section("Testing (Dev build)"),
+        h(Opt, { active: true, disabled: !s.enabled, onClick: () => {
+          const r = runCycle("manual");
+          if (r && r.note) notify("Nothing built: " + r.note + ".");
+        } }, "Run Development Cycle Now"),
+        Small("Skip 2 Weeks and Finish Now on each zone only change that zone, not the game clock."),
+        !wipeAsk
+          ? h(Opt, { disabled: !state.ready, onClick: () => ((wipeAsk = true), emit()) }, "Wipe All TOD Changes…")
+          : h(
+              "div",
+              { className: "flex flex-col gap-2 rounded border p-2" },
+              Small("Removes every person TOD added, moves relocated people back, and clears all zones, streets and new buildings in this game. Money spent is not refunded. Save afterwards to keep it."),
+              h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: wipeTod }, "Wipe Everything"), h(Opt, { onClick: () => ((wipeAsk = false), emit()) }, "Cancel"))
+            ),
+        Divider(),
+        h(
+          Expander,
+          { id: "advanced", title: "advanced settings", defaultOpen: false },
+          h(SliderRow, { label: "Pull of stations: growth is " + (s.nearGrowth || TUNING.NEAR_GROWTH_DEFAULT) + "× likelier near one", value: s.nearGrowth || TUNING.NEAR_GROWTH_DEFAULT, min: 1, max: 15, step: 1, onChange: (v) => setSetting("nearGrowth", v) }),
+          h(SliderRow, { label: "Growth near stations tops out at " + (s.nearCap || TUNING.NEAR_CAP_DEFAULT) + "× the city rate" + (tr && tr.capped ? " (limiting now)" : ""), value: s.nearCap || TUNING.NEAR_CAP_DEFAULT, min: 1.5, max: 8, step: 0.5, onChange: (v) => setSetting("nearCap", v) }),
+          h(SliderRow, { label: "Zone move-ins from areas without transit: " + s.relocate + "%", value: s.relocate, min: 0, max: 60, step: 5, onChange: (v) => setSetting("relocate", v) }),
+          Small("Zones lease faster at busy hubs. People moving in come only from areas without transit, and no place loses more than " + Math.round(TUNING.RELOCATE_MAX_SHARE * 100) + "% of its people or jobs. Rezoned developers slow down while more than " + Math.round(TUNING.BRAKE_FREE * 100) + "% of what they built is empty."),
+          h(Choice, { label: "Development cycle", value: s.cycleDays, options: CYCLE_CHOICES.map((d) => ({ value: d, label: d === 1 ? "Every day" : "Every " + d + " days" })), onChange: (v) => setSetting("cycleDays", v) }),
+          h(OnOff, { label: "Development", value: s.enabled, onChange: (v) => setSetting("enabled", v) })
+        ),
+        // @dev-end
+      )
+    );
+  }
+
+  // ---------------------------------------------------------------- wiring
+  let mapHandlersFor = null;
+  api.hooks.onMapReady(guard("map ready", (map) => {
+    mapRef = map;
+    layersFresh = false;
+    refreshMap(true);
+    if (mapHandlersFor !== map) {
+      mapHandlersFor = map;
+      try {
+        map.on("styledata", guard("styledata", () => {
+          if (!map.getLayer(LYR.buildings) || !map.getSource(SRC.zones)) {
+            layersFresh = false;
+            refreshMap(true);
+          }
+        }));
+        map.on("click", guard("click", onMapClick));
+        map.on("moveend", guard("moveend", () => {
+          scheduleScan();
+          if (airShown()) refreshAir();
+        }));
+        map.on("pitch", guard("pitch", syncPitch));
+        map.on("styledata", () => setTimeout(guard("shadows", keepAboveShadows), 0)); // shadows can be switched on later
+        map.on("dblclick", guard("dblclick", onMapDblClick));
+        map.on("mousemove", guard("mousemove", onMapMove));
+        map.on("contextmenu", guard("contextmenu", onMapContextMenu));
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    if (!panelRegistered) {
+      panelRegistered = true;
+      try {
+        api.ui.addFloatingPanel({ id: PANEL_ID, title: DEV ? "Ultimate TOD (Dev)" : "Ultimate TOD", icon: "Building2", defaultWidth: 500, defaultHeight: 700, minWidth: 380, minHeight: 320, render: SafePanel });
+      } catch (e) {
+        console.error(TAG + " could not add panel", e);
+      }
+    }
+    setTimeout(guard("map ready", () => ensureSession("map ready")), 1500);
+  }));
+
+  window.addEventListener("beforeunload", guard("quit", () => saveTimer && saveLedger()));
+  window.addEventListener("keydown", guard("keys", (e) => {
+    if (e.key === "Escape" && state.draw.phase !== "idle") cancelDrawing();
+    else if ((state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect") && !/input|textarea|select/i.test((e.target && e.target.tagName) || "") && (e.key === "Backspace" || e.key === "Delete" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z"))) {
+      e.preventDefault();
+      e.stopPropagation();
+      undoPoint();
+    }
+  }), true); // capture: runs before the game's own shortcuts
+
+  api.hooks.onGameLoaded(guard("game loaded", () => loadSession("save loaded")));
+  api.hooks.onGameInit(guard("new game", () => setTimeout(guard("new game", () => ensureSession("new game")), 1500)));
+  api.hooks.onDayChange(guard("day change", onDay));
+  api.hooks.onStationBuilt(guard("station built", () => {
+    if (state.ready) {
+      syncSites(operatingStations(), nowT());
+      emit();
+    }
+  }));
+  api.hooks.onGameEnd(guard("game end", () => {
+    if (saveTimer) saveLedger(); // write any batched growth before the game closes
+    loadGen++;
+    state.ready = false;
+    state.sessionId = null;
+    state.ledger = null;
+    state.lastCycle = null;
+    state.draw = { phase: "idle", station: null, verts: [], hover: null, proposal: null };
+    emit();
+    refreshMap(true);
+  }));
+
+  // internals for the automated tests (only when the test harness asks for them)
+  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows };
+  // @dev-start
+  Object.assign(window.__TOD, { completeZone, wipeTod });
+  // @dev-end
+
+  loadSettings();
+  console.log(TAG + " v" + MOD_VERSION + " loaded (API " + api.version + ", " + (nativePersistence ? "native demand persistence" : "ledger replay") + ")");
+})();
