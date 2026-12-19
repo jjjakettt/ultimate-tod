@@ -48,7 +48,7 @@ Stations with service slowly attract development on their own, even without a zo
 
 In Railyard, search for Ultimate TOD and install it.
 
-To install by hand, download `ultimate-tod-<version>.zip` from [Releases](https://github.com/jjjakettt/ultimate-tod/releases), unzip it, and put the `ultimate-tod` folder in the game's mods folder (on macOS, `~/Library/Application Support/metro-maker4/mods/`). Then enable it in the game's mod settings and restart.
+To install by hand, download `ultimate-tod-<version>.zip` from [Releases](https://github.com/jjjakettt/ultimate-tod/releases), make a folder named `ultimate-tod` in the game's mods folder (on macOS, `~/Library/Application Support/metro-maker4/mods/`), and unzip the files into it. Then enable it in the game's mod settings and restart.
 
 Open the Ultimate TOD panel and press Draw a TOD Zone to start.
 
