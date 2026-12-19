@@ -4508,6 +4508,57 @@
     notify("TOD wiped: " + fmt(removed) + " added commuter groups removed, " + fmt(back.length) + " relocations undone, zones, streets and buildings cleared.");
     return { ok: true, removed, restored: back.length, points: pts.size };
   }
+
+  // Testing: delete one zone (and any zones merged into it). Everything the mod added is taken
+  // out of the game, the zone's records are dropped from the ledger, and the rest is replayed,
+  // so other zones, organic growth and city growth stay exactly as they were. Money is not touched.
+  let deleteAsk = null;
+  function deleteZone(zid) {
+    const L = state.ledger;
+    const z = L && L.zones[zid];
+    if (!z || !state.ready) return { ok: false };
+    const gone = new Set(Object.keys(L.zones).filter((id) => activeZone(L, id) === z));
+    const demand0 = safe(() => api.gameState.getDemandData(), null);
+    if (!demand0) return { ok: false };
+    // 1. take everything the mod added out of the game
+    const has0 = (id) => demand0.popsMap.has(id);
+    const ids = applied.popIds.filter(has0);
+    for (let i = 0; i < ids.length; i += 20000) safe(() => demandApi.removePops(ids.slice(i, i + 20000)), null);
+    const back = [];
+    for (const [key, orig] of applied.moves) {
+      const [id, end] = key.split("|");
+      if (!has0(id) || !orig) continue;
+      back.push(end === "j" ? { id, jobId: orig } : { id, residenceId: orig });
+    }
+    if (back.length) safe(() => demandApi.updatePops(back), null);
+    // 2. drop the zone's own demand points and its records
+    let people = 0;
+    for (const id of gone) for (const x of L.zones[id].extraPoints || []) if (demand0.points.has(x.id)) safe(() => demandApi.removeDemandPoint(x.id), null);
+    for (const b of L.batches) {
+      b.pops = b.pops.filter((e) => !(e[3] && gone.has(e[3])) || ((people += e[2]), false));
+      if (b.moves) b.moves = b.moves.filter((m) => !(m[4] && gone.has(m[4])));
+      if (b.zs) for (const id of gone) delete b.zs[id];
+    }
+    L.batches = L.batches.filter((b) => b.pops.length || (b.moves && b.moves.length) || (b.zs && Object.keys(b.zs).length));
+    for (const id of gone) {
+      delete L.zones[id];
+      covered.delete(id);
+      delete openLists["card-" + id];
+      delete openLists["zone-" + id];
+    }
+    mergeCache.clear();
+    // 3. put back everything else
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    const r = demand ? replayLedger(L, demand) : { pops: 0, moves: 0 };
+    recomputeTotals(L);
+    saveLedger();
+    deleteAsk = null;
+    applyHiddenBuildings();
+    emit();
+    refreshMap(true);
+    notify(z.name + " deleted: " + fmt(people) + " people it added removed" + (gone.size > 1 ? " (with " + (gone.size - 1) + " zones merged into it)" : "") + ".");
+    return { ok: true, removed: gone.size, people, replayed: r.pops };
+  }
   // @dev-end
 
   // ---------------------------------------------------------------- panel UI (styled like the Catchment Area Viewer)
@@ -4778,7 +4829,17 @@
           ? h(Choice, { label: "Height limit" + (z.model === "build" ? " (raising it costs, lowering refunds unbuilt space)" : ""), value: z.maxHeight || null, options: limitOptions(z.density), onChange: (v) => setZoneMaxHeight(z.id, v) })
           : null,
         mi && !mi.ok ? Small(mi.group.length + " zones are within 400 m of each other. " + (mi.an.heightCap ? "They can't become a District: it would be within " + AIRPORT_LIMIT_M / 1000 + " km of an airport." : "A District needs 2+ lines in the combined area (now " + mi.an.lines + ").")) : null,
-        built < z.capacity ? h(Opt, { onClick: () => stopZone(z.id) }, "Stop Development") : null
+        built < z.capacity ? h(Opt, { onClick: () => stopZone(z.id) }, "Stop Development") : null,
+        // @dev-start
+        deleteAsk !== z.id
+          ? h(Opt, { disabled: !state.ready || state.draw.phase !== "idle", onClick: () => ((deleteAsk = z.id), emit()) }, "Delete Zone…")
+          : h(
+              "div",
+              { className: "flex flex-col gap-2 rounded border p-2" },
+              Small("Deletes " + z.name + ": its buildings, the people it added and the people who moved in go away, and the game's old buildings come back. Money spent is not refunded. Save afterwards to keep it."),
+              h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: () => deleteZone(z.id) }, "Delete"), h(Opt, { onClick: () => ((deleteAsk = null), emit()) }, "Cancel"))
+            ),
+        // @dev-end
       )
     );
   }
@@ -4986,7 +5047,7 @@
   // internals for the automated tests (only when the test harness asks for them)
   if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows };
   // @dev-start
-  Object.assign(window.__TOD, { completeZone, wipeTod });
+  Object.assign(window.__TOD, { completeZone, wipeTod, deleteZone });
   // @dev-end
 
   loadSettings();
