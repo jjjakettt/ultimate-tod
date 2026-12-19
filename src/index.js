@@ -4868,21 +4868,7 @@
         Divider(),
         Section("City Growth"),
         tr ? Stats([["Near stations", tr.near.toFixed(1) + "%/yr"], ["No transit", tr.far.toFixed(2) + "%/yr"], ["People near a station", Math.round(tr.share * 100) + "%"]]) : null,
-        // @dev-start
-        h(SliderRow, { label: "City growth: " + s.cityGrowth + "% per year" + (pace !== 1 ? " (×" + pace + " pace)" : ""), value: s.cityGrowth, min: 0, max: 5, step: 0.25, onChange: (v) => setSetting("cityGrowth", v) }),
-        // @dev-end
         Small("Most growth lands near stations. TOD zones add more on top as they lease up."),
-        // @dev-start
-        Divider(),
-        Section("Game Pace"),
-        h(Choice, { value: s.gamePace || 1, options: GAME_PACES, onChange: (v) => setSetting("gamePace", v) }),
-        Small((pace === 1 ? "Realistic speed" : "Everything runs " + pace + "× faster") + ": funded zones take ~" + (demoDays({}) + conDays({})) + " days, rezoning permits " + permitDays({}) + " days."),
-        Divider(),
-        Section("Organic Growth"),
-        h(OnOff, { label: "Stations attract development", value: s.organic, onChange: (v) => setSetting("organic", v) }),
-        s.organic ? h(SliderRow, { label: "Intensity: " + s.intensity + "× (about " + fmt(TUNING.BASE_POTENTIAL * s.intensity) + " people per single-line station)", value: s.intensity, min: 0.25, max: 3, step: 0.25, onChange: (v) => setSetting("intensity", v) }) : null,
-        s.organic ? h(Choice, { label: "Speed", value: s.pace, options: [{ value: "slow", label: "Slow" }, { value: "normal", label: "Normal" }, { value: "fast", label: "Fast" }], onChange: (v) => setSetting("pace", v) }) : null,
-        // @dev-end
         s.organic && siteList.length ? h(Expander, { id: "sites", title: "stations attracting development (" + siteList.length + ")" }, siteList.map((site) => h(SiteRow, { key: site.id, site, now: t }))) : null,
         Divider(),
         Section("Display"),
@@ -4890,30 +4876,36 @@
         h(Choice, { label: "New buildings", value: s.buildingStyle, options: Object.keys(BUILDING_STYLES).map((k) => ({ value: k, label: BUILDING_STYLES[k].label })), onChange: (v) => setSetting("buildingStyle", v) }),
         // @dev-start
         Divider(),
-        Section("Testing (Dev build)"),
-        h(Opt, { active: true, disabled: !s.enabled, onClick: () => {
-          const r = runCycle("manual");
-          if (r && r.note) notify("Nothing built: " + r.note + ".");
-        } }, "Run Development Cycle Now"),
-        Small("Skip 2 Weeks and Finish Now on each zone only change that zone, not the game clock."),
-        !wipeAsk
-          ? h(Opt, { disabled: !state.ready, onClick: () => ((wipeAsk = true), emit()) }, "Wipe All TOD Changes…")
-          : h(
-              "div",
-              { className: "flex flex-col gap-2 rounded border p-2" },
-              Small("Removes every person TOD added, moves relocated people back, and clears all zones, streets and new buildings in this game. Money spent is not refunded. Save afterwards to keep it."),
-              h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: wipeTod }, "Wipe Everything"), h(Opt, { onClick: () => ((wipeAsk = false), emit()) }, "Cancel"))
-            ),
-        Divider(),
         h(
           Expander,
-          { id: "advanced", title: "advanced settings", defaultOpen: false },
+          { id: "devtools", title: "testing tools (dev build)", defaultOpen: false },
+          h(Opt, { active: true, disabled: !s.enabled, onClick: () => {
+            const r = runCycle("manual");
+            if (r && r.note) notify("Nothing built: " + r.note + ".");
+          } }, "Run Development Cycle Now"),
+          Small("Skip 2 Weeks and Finish Now on each zone only change that zone, not the game clock."),
+          Section("Game Pace"),
+          h(Choice, { value: s.gamePace || 1, options: GAME_PACES, onChange: (v) => setSetting("gamePace", v) }),
+          Small((pace === 1 ? "Realistic speed" : "Everything runs " + pace + "× faster") + ": funded zones take ~" + (demoDays({}) + conDays({})) + " days, rezoning permits " + permitDays({}) + " days."),
+          Section("Growth Tuning"),
+          h(SliderRow, { label: "City growth: " + s.cityGrowth + "% per year" + (pace !== 1 ? " (×" + pace + " pace)" : ""), value: s.cityGrowth, min: 0, max: 5, step: 0.25, onChange: (v) => setSetting("cityGrowth", v) }),
+          h(OnOff, { label: "Organic Growth: stations attract development", value: s.organic, onChange: (v) => setSetting("organic", v) }),
+          s.organic ? h(SliderRow, { label: "Intensity: " + s.intensity + "× (about " + fmt(TUNING.BASE_POTENTIAL * s.intensity) + " people per single-line station)", value: s.intensity, min: 0.25, max: 3, step: 0.25, onChange: (v) => setSetting("intensity", v) }) : null,
+          s.organic ? h(Choice, { label: "Speed", value: s.pace, options: [{ value: "slow", label: "Slow" }, { value: "normal", label: "Normal" }, { value: "fast", label: "Fast" }], onChange: (v) => setSetting("pace", v) }) : null,
           h(SliderRow, { label: "Pull of stations: growth is " + (s.nearGrowth || TUNING.NEAR_GROWTH_DEFAULT) + "× likelier near one", value: s.nearGrowth || TUNING.NEAR_GROWTH_DEFAULT, min: 1, max: 15, step: 1, onChange: (v) => setSetting("nearGrowth", v) }),
           h(SliderRow, { label: "Growth near stations tops out at " + (s.nearCap || TUNING.NEAR_CAP_DEFAULT) + "× the city rate" + (tr && tr.capped ? " (limiting now)" : ""), value: s.nearCap || TUNING.NEAR_CAP_DEFAULT, min: 1.5, max: 8, step: 0.5, onChange: (v) => setSetting("nearCap", v) }),
           h(SliderRow, { label: "Zone move-ins from areas without transit: " + s.relocate + "%", value: s.relocate, min: 0, max: 60, step: 5, onChange: (v) => setSetting("relocate", v) }),
           Small("Zones lease faster at busy hubs. People moving in come only from areas without transit, and no place loses more than " + Math.round(TUNING.RELOCATE_MAX_SHARE * 100) + "% of its people or jobs. Rezoned developers slow down while more than " + Math.round(TUNING.BRAKE_FREE * 100) + "% of what they built is empty."),
           h(Choice, { label: "Development cycle", value: s.cycleDays, options: CYCLE_CHOICES.map((d) => ({ value: d, label: d === 1 ? "Every day" : "Every " + d + " days" })), onChange: (v) => setSetting("cycleDays", v) }),
-          h(OnOff, { label: "Development", value: s.enabled, onChange: (v) => setSetting("enabled", v) })
+          h(OnOff, { label: "Development", value: s.enabled, onChange: (v) => setSetting("enabled", v) }),
+          !wipeAsk
+            ? h(Opt, { disabled: !state.ready, onClick: () => ((wipeAsk = true), emit()) }, "Wipe All TOD Changes…")
+            : h(
+                "div",
+                { className: "flex flex-col gap-2 rounded border p-2" },
+                Small("Removes every person TOD added, moves relocated people back, and clears all zones, streets and new buildings in this game. Money spent is not refunded. Save afterwards to keep it."),
+                h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: wipeTod }, "Wipe Everything"), h(Opt, { onClick: () => ((wipeAsk = false), emit()) }, "Cancel"))
+              )
         ),
         // @dev-end
       )
