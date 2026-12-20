@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.3";
+  const MOD_VERSION = "1.0.4";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag
@@ -761,10 +761,11 @@
     return new TextDecoder().decode(buf);
   }
   const roadUrls = (code) => dataUrls(code, "roads");
-  async function dataUrls(code, file) {
+  async function dataUrls(code, file, ext) {
+    ext = ext || ".geojson";
     const urls = [];
     const seen = safe(() => performance.getEntriesByType("resource").map((e) => e.name), []) || [];
-    for (const u of seen) if (u.includes("/" + file + ".geojson")) urls.push(u);
+    for (const u of seen) if (u.includes("/" + file + ext)) urls.push(u);
     const base = new Set();
     for (const u of seen) {
       const m = u.match(/^(https?:\/\/(?:127\.0\.0\.1|localhost):\d+)\//);
@@ -778,8 +779,8 @@
       const port = await Promise.resolve(safe(() => bridge.getDataServerPort(), null)).catch(() => null);
       if (port) base.add("http://127.0.0.1:" + port);
     }
-    for (const b of base) urls.push(b + "/data/" + code + "/" + file + ".geojson", b + "/data/" + code + "/" + file + ".geojson.gz");
-    urls.push("/data/" + code + "/" + file + ".geojson");
+    for (const b of base) urls.push(b + "/data/" + code + "/" + file + ext, b + "/data/" + code + "/" + file + ext + ".gz");
+    urls.push("/data/" + code + "/" + file + ext);
     return [...new Set(urls)];
   }
   function indexRoads(fc) {
@@ -2590,6 +2591,17 @@
   // What this session has applied to the game's demand, so it can be taken back out
   // (the ledger itself is replayed on every load, so this covers everything that is live).
   const applied = { popIds: [], moves: new Map() }; // moves: "popId|end" -> the point it came from
+  // Each pop entry keeps the game's id for its group at e[5] ([home, job, size, zone, kind, id]),
+  // so a zone knows exactly which groups are its own, across saves.
+  function tagEntries(entries, ids) {
+    if (!ids) return;
+    entries.forEach((e, i) => {
+      if (!ids[i]) return;
+      if (e[3] === undefined) e[3] = null;
+      if (e[4] === undefined) e[4] = null;
+      e[5] = ids[i];
+    });
+  }
   function trackMoves(moves, popsMap) {
     for (const m of moves) {
       const key = m.id + "|" + (m.jobId ? "j" : "r");
@@ -2630,11 +2642,13 @@
 
     const exists = (id) => created.has(id) || points.has(id);
     const pops = [];
+    const popEntries = [];
     const moves = [];
     let skipped = 0;
     for (const b of L.batches) {
-      for (const [home, job, size] of b.pops) {
-        if (exists(home) && exists(job)) pops.push({ residenceId: home, jobId: job, size });
+      for (const e of b.pops) {
+        const [home, job, size] = e;
+        if (exists(home) && exists(job)) (pops.push({ residenceId: home, jobId: job, size }), popEntries.push(e));
         else skipped++;
       }
       for (const [popId, end, pid] of b.moves || []) {
@@ -2650,6 +2664,7 @@
         break;
       }
       if (res.popIds) applied.popIds.push(...res.popIds);
+      tagEntries(popEntries.slice(i, i + 20000), res.popIds);
     }
     if (moves.length) {
       trackMoves(moves, demand.popsMap);
@@ -2675,11 +2690,29 @@
       byKey.get(k).push(p.id);
     }
     let matched = 0;
+    const claim = (k, id) => {
+      const ids = byKey.get(k);
+      const i = ids ? ids.indexOf(id) : -1;
+      if (i < 0) return false;
+      ids.splice(i, 1);
+      return true;
+    };
+    const untagged = [];
     for (const b of L.batches)
-      for (const [home, job, size] of b.pops) {
-        const ids = byKey.get(home + "|" + job + "|" + size);
-        if (ids && ids.length) (applied.popIds.push(ids.pop()), matched++);
+      for (const e of b.pops) {
+        const k = e[0] + "|" + e[1] + "|" + e[2];
+        if (e[5] && claim(k, e[5])) (applied.popIds.push(e[5]), matched++);
+        else untagged.push([e, k]);
       }
+    for (const [e, k] of untagged) {
+      const ids = byKey.get(k);
+      if (ids && ids.length) {
+        const id = ids.pop();
+        tagEntries([e], [id]);
+        applied.popIds.push(id);
+        matched++;
+      }
+    }
     for (const b of L.batches)
       for (const m of b.moves || []) {
         const [popId, end, pid, , , orig] = m;
@@ -2696,6 +2729,46 @@
       notify("Ultimate TOD cleaned up " + fmt(stray.length * TUNING.POP_CHUNK) + " leftover people from deleted zones. Save to keep it.");
     }
     return { matched, stray: stray.length };
+  }
+
+  // Older versions' Delete Zone dropped the records of people a zone had moved in, so they stayed put.
+  // Compare the game's own groups with the city's original data and send back anyone the ledger
+  // can't account for. Runs only on saves that hold this mod's changes.
+  async function repairMoves(L, gen) {
+    const code = cityCode();
+    if (!code || !L) return 0;
+    let base = null;
+    for (const u of await dataUrls(code, "demand_data", ".json")) {
+      try {
+        const r = await fetch(u);
+        if (!r.ok) continue;
+        base = JSON.parse(await readMaybeGzip(r));
+        if (base && Array.isArray(base.pops)) break;
+      } catch (e) {}
+      base = null;
+    }
+    if (!base || gen !== loadGen || state.ledger !== L) return 0;
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    if (!demand) return 0;
+    const known = new Set();
+    for (const b of L.batches) for (const m of b.moves || []) known.add(m[0] + "|" + m[1]);
+    const back = [];
+    let people = 0;
+    for (const bp of base.pops) {
+      const id = String(bp.id);
+      const p = demand.popsMap.get(id);
+      if (!p) continue;
+      const u = { id };
+      if (p.residenceId !== bp.residenceId && !known.has(id + "|r") && demand.points.has(bp.residenceId)) u.residenceId = bp.residenceId;
+      if (p.jobId !== bp.jobId && !known.has(id + "|j") && demand.points.has(bp.jobId)) u.jobId = bp.jobId;
+      if (u.residenceId || u.jobId) (back.push(u), (people += p.size || 0));
+    }
+    if (!back.length) return 0;
+    const res = safe(() => demandApi.updatePops(back), null);
+    if (!res || !res.success) return console.warn(TAG + " could not send relocated people back", res && res.error), 0;
+    console.log(TAG + " sent " + back.length + " relocated groups back home (no record of their move)");
+    notify("Ultimate TOD sent " + fmt(people) + " people back to their original homes and jobs (moved by zones that were deleted). Save to keep it.");
+    return back.length;
   }
 
   async function loadSession(reason) {
@@ -2791,7 +2864,10 @@
       if (!present && (L.batches.length || Object.keys(L.zones).length)) {
         const r = replayLedger(L, demand);
         console.log(TAG + " replayed " + r.pops + " commuter groups and " + r.moves + " relocations for this save");
-      } else if (present) adoptApplied(L, demand);
+      } else if (present) {
+        adoptApplied(L, demand);
+        if (nativePersistence) repairMoves(L, gen).catch((e) => console.warn(TAG + " move repair failed", e));
+      }
       if (!state.blocked) ensureMarker(demand);
       migrateZones(L, demand);
     }
@@ -3343,6 +3419,7 @@
         return null;
       }
       if (res.popIds) applied.popIds.push(...res.popIds);
+      tagEntries(pops, res.popIds);
     }
     let moves = out.moves;
     if (moves.length) {
@@ -5128,7 +5205,7 @@
   }));
 
   // internals for the automated tests (only when the test harness asks for them)
-  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied };
+  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves };
   // @dev-start
   Object.assign(window.__TOD, { completeZone, wipeTod });
   // @dev-end
