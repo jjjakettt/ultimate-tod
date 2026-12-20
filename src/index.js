@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.2";
+  const MOD_VERSION = "1.0.3";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag
@@ -2660,6 +2660,44 @@
     return { pops: pops.length, moves: moves.length };
   }
 
+  // A save that already holds this mod's changes (the game keeps them since 1.8): work out which
+  // live groups are ours by matching them to the ledger, so deleting and wiping can take them out.
+  // Groups the mod made that the ledger no longer has (left by older versions' Delete Zone, or added
+  // twice) are removed: they're the mod's size, carry the game's "mod-pop" ids, and match nothing.
+  function adoptApplied(L, demand) {
+    applied.popIds = [];
+    applied.moves = new Map();
+    const byKey = new Map();
+    for (const p of demand.popsMap.values()) {
+      if (typeof p.id !== "string" || !p.id.startsWith("mod-pop")) continue;
+      const k = p.residenceId + "|" + p.jobId + "|" + p.size;
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push(p.id);
+    }
+    let matched = 0;
+    for (const b of L.batches)
+      for (const [home, job, size] of b.pops) {
+        const ids = byKey.get(home + "|" + job + "|" + size);
+        if (ids && ids.length) (applied.popIds.push(ids.pop()), matched++);
+      }
+    for (const b of L.batches)
+      for (const m of b.moves || []) {
+        const [popId, end, pid, , , orig] = m;
+        const key = popId + "|" + end;
+        const p = demand.popsMap.get(popId);
+        if (!p || applied.moves.has(key) || !orig) continue;
+        if ((end === "j" ? p.jobId : p.residenceId) === pid || b.moves.some((n) => n !== m && n[0] === popId && n[1] === end)) applied.moves.set(key, orig);
+      }
+    const stray = [];
+    for (const [k, ids] of byKey) if (k.endsWith("|" + TUNING.POP_CHUNK)) stray.push(...ids);
+    if (stray.length) {
+      for (let i = 0; i < stray.length; i += 20000) safe(() => demandApi.removePops(stray.slice(i, i + 20000)), null);
+      console.log(TAG + " removed " + stray.length + " leftover groups the ledger no longer has");
+      notify("Ultimate TOD cleaned up " + fmt(stray.length * TUNING.POP_CHUNK) + " leftover people from deleted zones. Save to keep it.");
+    }
+    return { matched, stray: stray.length };
+  }
+
   async function loadSession(reason) {
     if (saveTimer && state.ledger) saveLedger(); // finish writing the game we're leaving
     const sid = safe(() => api.gameState.getGameSessionId(), null);
@@ -2753,7 +2791,7 @@
       if (!present && (L.batches.length || Object.keys(L.zones).length)) {
         const r = replayLedger(L, demand);
         console.log(TAG + " replayed " + r.pops + " commuter groups and " + r.moves + " relocations for this save");
-      }
+      } else if (present) adoptApplied(L, demand);
       if (!state.blocked) ensureMarker(demand);
       migrateZones(L, demand);
     }
@@ -5090,7 +5128,7 @@
   }));
 
   // internals for the automated tests (only when the test harness asks for them)
-  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData };
+  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied };
   // @dev-start
   Object.assign(window.__TOD, { completeZone, wipeTod });
   // @dev-end
