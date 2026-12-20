@@ -10,6 +10,8 @@ A transit-oriented development mod for Subway Builder. Draw a zone around a stat
 
 Outline an area that reaches within 800 m of a station. The closer land is to the station, the more it can hold: land within 400 m counts fully, 400 to 800 m less, and 800 to 1,200 m only a little. Pick a density (Low-Rise, Mid-Rise, High-Rise or District) and a mix of housing, offices or both.
 
+To remove a zone, press Delete a Zone and click it on the map, then confirm. Its buildings and the people it brought go away, and the game's own buildings come back. Money spent isn't refunded.
+
 ### Two ways to build
 
 - Rezone (US style): pay a small planning fee. After permits, private developers build at a pace set by ridership, city growth and how many lines meet at the station. You earn nothing directly, only the extra fares.

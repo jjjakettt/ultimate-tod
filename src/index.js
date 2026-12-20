@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.1";
+  const MOD_VERSION = "1.0.2";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag
@@ -3783,7 +3783,7 @@
     }
     const map = getMap();
     if (map) {
-      const drawing = state.draw.phase === "station" || state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect";
+      const drawing = state.draw.phase === "pickDelete" || state.draw.phase === "station" || state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect";
       safe(() => (map.getCanvas().style.cursor = drawing ? "crosshair" : ""));
       safe(() => (drawing ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable()));
     }
@@ -3910,6 +3910,12 @@
   }
   function onMapClick(e) {
     const d = state.draw;
+    if (d.phase === "pickDelete" && e && e.lngLat) {
+      const z = zoneAt([e.lngLat.lng, e.lngLat.lat]);
+      if (!z) return notify("Click inside a zone's outline.");
+      setDraw({ zoneId: z.id });
+      return refreshDrawLayer();
+    }
     if (d.phase === "idle" || d.phase === "confirm" || !e || !e.lngLat) return;
     const loc = [e.lngLat.lng, e.lngLat.lat];
     if (d.phase === "streets" || d.phase === "protect") {
@@ -3947,6 +3953,12 @@
     finishShape();
   }
   function onMapMove(e) {
+    if (state.draw.phase === "pickDelete" && e && e.lngLat) {
+      const z = zoneAt([e.lngLat.lng, e.lngLat.lat]);
+      const id = z ? z.id : null;
+      if (id !== state.draw.hover) ((state.draw.hover = id), refreshDrawLayer());
+      return;
+    }
     if ((state.draw.phase !== "shape" && state.draw.phase !== "streets" && state.draw.phase !== "protect") || !e || !e.lngLat) return;
     state.draw.hover = [e.lngLat.lng, e.lngLat.lat];
     refreshDrawLayer();
@@ -4043,6 +4055,12 @@
       if (cur.length >= 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: cur }, properties: { kind: "street" } });
       d.verts.forEach((v) => features.push({ type: "Feature", geometry: { type: "Point", coordinates: v }, properties: { kind: "vertex" } }));
     }
+    if (d.phase === "pickDelete" && state.ledger) {
+      for (const z of liveZones(state.ledger)) {
+        const kind = z.id === d.zoneId ? "pickSel" : z.id === d.hover ? "pick" : "zoneEdge";
+        features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(z.polygon)] }, properties: { kind } });
+      }
+    }
     return { type: "FeatureCollection", features };
   }
 
@@ -4084,7 +4102,7 @@
       { src: SRC.zones, spec: { id: LYR.protectFill, type: "fill", source: SRC.zones, filter: ["==", ["get", "kind"], "protected"], paint: { "fill-color": "#4ade80", "fill-opacity": 0.12 } } },
       { src: SRC.zones, spec: { id: LYR.zoneLine, type: "line", source: SRC.zones, paint: { "line-color": ["match", ["get", "kind"], "protected", "#4ade80", "#a78bfa"], "line-width": 2, "line-dasharray": [2, 1.5], "line-opacity": 0.9 } } },
       // (station-site rings removed in 1.0: the panel's station list shows the same thing)
-      { src: SRC.draw, spec: { id: LYR.drawFill, type: "fill", source: SRC.draw, filter: ["in", ["get", "kind"], ["literal", ["shape", "protect"]]], paint: { "fill-color": ["match", ["get", "kind"], "protect", "#4ade80", "#a78bfa"], "fill-opacity": 0.25 } } },
+      { src: SRC.draw, spec: { id: LYR.drawFill, type: "fill", source: SRC.draw, filter: ["in", ["get", "kind"], ["literal", ["shape", "protect", "pick", "pickSel"]]], paint: { "fill-color": ["match", ["get", "kind"], "protect", "#4ade80", "pick", "#f87171", "pickSel", "#ef4444", "#a78bfa"], "fill-opacity": ["match", ["get", "kind"], "pick", 0.2, "pickSel", 0.4, 0.25] } } },
       {
         src: SRC.draw,
         spec: {
@@ -4093,8 +4111,8 @@
           source: SRC.draw,
           filter: ["!=", ["get", "kind"], "vertex"],
           paint: {
-            "line-color": ["match", ["get", "kind"], "street", "#7dd3fc", "protect", "#4ade80", "zoneEdge", "rgba(167, 139, 250, 0.6)", "r400", "rgb(168, 202, 168)", "r800", "rgba(168, 202, 168, 0.6)", "r1200", "rgba(168, 202, 168, 0.3)", "#a78bfa"],
-            "line-width": ["match", ["get", "kind"], "shape", 2, "protect", 2, "street", 4, 1],
+            "line-color": ["match", ["get", "kind"], "street", "#7dd3fc", "pick", "#f87171", "pickSel", "#ef4444", "protect", "#4ade80", "zoneEdge", "rgba(167, 139, 250, 0.6)", "r400", "rgb(168, 202, 168)", "r800", "rgba(168, 202, 168, 0.6)", "r1200", "rgba(168, 202, 168, 0.3)", "#a78bfa"],
+            "line-width": ["match", ["get", "kind"], "shape", 2, "protect", 2, "street", 4, "pick", 2, "pickSel", 3, 1],
           },
         },
       },
@@ -4508,8 +4526,9 @@
     notify("TOD wiped: " + fmt(removed) + " added commuter groups removed, " + fmt(back.length) + " relocations undone, zones, streets and buildings cleared.");
     return { ok: true, removed, restored: back.length, points: pts.size };
   }
+  // @dev-end
 
-  // Testing: delete one zone (and any zones merged into it). Everything the mod added is taken
+  // Delete one zone (and any zones merged into it). Everything the mod added is taken
   // out of the game, the zone's records are dropped from the ledger, and the rest is replayed,
   // so other zones, organic growth and city growth stay exactly as they were. Money is not touched.
   let deleteAsk = null;
@@ -4556,10 +4575,25 @@
     applyHiddenBuildings();
     emit();
     refreshMap(true);
+    if (state.draw.phase === "pickDelete") setDraw({ phase: "idle", zoneId: null, hover: null });
     notify(z.name + " deleted: " + fmt(people) + " people it added removed" + (gone.size > 1 ? " (with " + (gone.size - 1) + " zones merged into it)" : "") + ".");
     return { ok: true, removed: gone.size, people, replayed: r.pops };
   }
-  // @dev-end
+  // Delete by clicking: pick a zone on the map, then confirm in the panel.
+  function zoneAt(loc) {
+    if (!state.ledger) return null;
+    const hits = liveZones(state.ledger).filter((z) => z.polygon && pointInPolygon(loc, z.polygon));
+    const size = (z) => { const b = ringBox(z.polygon); return (b[2] - b[0]) * (b[3] - b[1]); };
+    hits.sort((a, b) => size(a) - size(b)); // the smallest one under the cursor
+    return hits[0] || null;
+  }
+  function startPickDelete() {
+    if (!state.ready || !state.ledger) return notify("Load a game first.");
+    if (!liveZones(state.ledger).length) return notify("There are no zones to delete.");
+    deleteAsk = null;
+    setDraw({ phase: "pickDelete", zoneId: null, hover: null, verts: [], proposal: null, rings: null });
+    refreshDrawLayer();
+  }
 
   // ---------------------------------------------------------------- panel UI (styled like the Catchment Area Viewer)
   const Btn = UI.Button || "button";
@@ -4660,8 +4694,21 @@
           h(OnOff, { label: "TOD on Map", value: state.settings.showOverlay, onChange: (v) => setSetting("showOverlay", v) }),
           state.settings.showOverlay && runways.list && runways.list.length ? h(Opt, { active: !!state.settings.showAirport, onClick: () => setSetting("showAirport", !state.settings.showAirport) }, (state.settings.showAirport ? "Hide" : "Show") + " Airport Heights") : null
         ),
-        airShown() ? h(AirLegend) : null
+        airShown() ? h(AirLegend) : null,
+        state.ledger && liveZones(state.ledger).length ? h(Opt, { disabled: !state.ready, onClick: startPickDelete }, "Delete a Zone") : null
       );
+    if (d.phase === "pickDelete") {
+      const z = d.zoneId && state.ledger && state.ledger.zones[d.zoneId];
+      if (!z)
+        return h("div", { className: "flex flex-col gap-2" }, Small("Click a zone on the map to delete it."), h(Opt, { onClick: cancelDrawing }, "Cancel"));
+      return h(
+        "div",
+        { className: "flex flex-col gap-2 rounded border p-2" },
+        Small("Delete " + z.name + "? Its buildings, the people it added and the people who moved in go away, and the game's old buildings come back. Money spent is not refunded. Save afterwards to keep it."),
+        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: () => deleteZone(z.id) }, "Delete"), h(Opt, { onClick: () => (setDraw({ zoneId: null }), refreshDrawLayer()) }, "Pick Another")),
+        h(Opt, { onClick: cancelDrawing }, "Cancel")
+      );
+    }
     if (d.phase === "streets") {
       return h(
         "div",
@@ -4830,7 +4877,6 @@
           : null,
         mi && !mi.ok ? Small(mi.group.length + " zones are within 400 m of each other. " + (mi.an.heightCap ? "They can't become a District: it would be within " + AIRPORT_LIMIT_M / 1000 + " km of an airport." : "A District needs 2+ lines in the combined area (now " + mi.an.lines + ").")) : null,
         built < z.capacity ? h(Opt, { onClick: () => stopZone(z.id) }, "Stop Development") : null,
-        // @dev-start
         deleteAsk !== z.id
           ? h(Opt, { disabled: !state.ready || state.draw.phase !== "idle", onClick: () => ((deleteAsk = z.id), emit()) }, "Delete Zone…")
           : h(
@@ -4839,7 +4885,6 @@
               Small("Deletes " + z.name + ": its buildings, the people it added and the people who moved in go away, and the game's old buildings come back. Money spent is not refunded. Save afterwards to keep it."),
               h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: () => deleteZone(z.id) }, "Delete"), h(Opt, { onClick: () => ((deleteAsk = null), emit()) }, "Cancel"))
             ),
-        // @dev-end
       )
     );
   }
@@ -5045,9 +5090,9 @@
   }));
 
   // internals for the automated tests (only when the test harness asks for them)
-  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows };
+  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData };
   // @dev-start
-  Object.assign(window.__TOD, { completeZone, wipeTod, deleteZone });
+  Object.assign(window.__TOD, { completeZone, wipeTod });
   // @dev-end
 
   loadSettings();
