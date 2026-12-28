@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.5";
+  const MOD_VERSION = "1.0.6";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag
@@ -1046,6 +1046,7 @@
     const L = state.ledger;
     if (!L || !roads.index) return;
     let n = 0;
+    for (const z of liveZones(L)) stampEdits(z);
     for (const z of liveZones(L))
       if (layoutStale(z)) {
         z.towers = null;
@@ -1057,6 +1058,19 @@
       refreshMap(true);
       console.log(TAG + " laid out " + n + " zone(s) along the city's streets");
     }
+    fillZones();
+  }
+  // Older zones get their block interiors filled one at a time, so the game never stops for long.
+  let fillTimer = null;
+  function fillZones() {
+    clearTimeout(fillTimer);
+    const L = state.ledger;
+    const z = L && roads.index && liveZones(L).find((x) => x.towers && (x.layout || 0) < LAYOUT_VERSION && !layoutStale(x));
+    if (!z) return;
+    if (safe(() => fillZone(z), null)) refreshMap(true);
+    z.layout = LAYOUT_VERSION;
+    saveLedgerSoon();
+    fillTimer = setTimeout(fillZones, 150);
   }
   function roadSegmentsFor(poly) {
     const fromFile = roadsInPolygon(poly, 80);
@@ -1183,7 +1197,6 @@
     high: { f: [18, 46], d: [18, 36], gap: [1, 5], set: [2, 5] },
     district: { f: [24, 56], d: [24, 46], gap: [2, 6], set: [2, 6] },
   };
-  const MAX_LOTS = 1200;
   const TOWER_MIN_WIDTH_M = 30; // narrower lots get mid-rise instead of a tower
   const TOWER_MAX_SLENDER = 6; // a tower is at most 6 times as tall as its lot is wide
   // Lot sizes by what goes on them: towers need big lots so they get a wide base.
@@ -1213,7 +1226,7 @@
     const C = cls === "tower" ? LOT_CLASS.tower[z.density] || LOT_CLASS.tower.high : z.density === "low" && cls === "low" ? P : LOT_CLASS[cls];
     return { f: rr(rnd, C.f), d: rr(rnd, C.d) };
   }
-  const LAYOUT_VERSION = 7; // 4: towers no longer squeezed by short road pieces; 5: funded towers build to the limit; 6: airport surfaces; 7: big mid/low-rise lots
+  const LAYOUT_VERSION = 9; // 9: buildings widened into the empty middle of their blocks (see fillZone); 4: towers no longer squeezed by short road pieces; 5: funded towers build to the limit; 6: airport surfaces; 7: big mid/low-rise lots
   // rezoned zones are unchanged by 5, so only funded ones are laid out again
   const layoutStale = (z) => {
     const v = z.layout || 0;
@@ -1222,7 +1235,7 @@
   // only zones under an airport surface change with 6
   const nearRunway = (z) => !!(z.heightCap || (runways.list && z.polygon.concat([z.center || centroid(z.polygon)]).some((q) => airAt(q) < Infinity)));
   const rr = (rnd, [a, b]) => a + rnd() * (b - a);
-  function placeTowers(z) {
+  function placeTowers(z, pins) {
     const poly = z.polygon;
     const rnd = seededRandom(hashStr(z.id));
     const lat0 = poly[0][1];
@@ -1236,10 +1249,68 @@
     const newSegs = [];
     for (const l of z.streets) for (let i = 1; i < l.length; i++) newSegs.push([l[i - 1], l[i], 6]);
     const segs = gameSegs || newSegs.length ? (gameSegs || []).concat(newSegs) : null;
-    const lots = gameSegs && segs.length ? placeLots(z, poly, segs, kx, ky, rnd, spts, dens, type) : null;
+    const lots = gameSegs && segs.length ? placeLots(z, poly, segs, kx, ky, rnd, spts, dens, type, null, { pins }) : null;
     return lots && lots.length >= 3 ? lots : scatterTowers(z, poly, segs, gameSegs, kx, ky, rnd, spts, dens, type);
   }
-  function placeLots(z, poly, segs, kx, ky, rnd, spts, dens, type) {
+  // Work on the lots a zone already has, without laying it out again. Without opt (zones from before
+  // version 9) every building widens into the empty ground around it. With opt, only ground near a change
+  // is touched: opt.near(lngLat) says where, opt.cut has the new street pieces buildings must clear.
+  // Returns the edited buildings that had to go, or null if it can't work here.
+  function fillZone(z, opt) {
+    const poly = z.polygon, gameSegs = roadSegmentsFor(poly);
+    const newSegs = [];
+    for (const l of z.streets || []) for (let i = 1; i < l.length; i++) newSegs.push([l[i - 1], l[i], 6]);
+    const segs = (gameSegs || []).concat(newSegs);
+    if (!segs.length || !z.towers || !z.towers.length) return null;
+    const spts = z.stationPts && z.stationPts.length ? z.stationPts : null;
+    const kx = 111320 * Math.cos(poly[0][1] * RAD), n = z.towers.length;
+    const r = placeLots(z, poly, segs, kx, 111320, seededRandom(hashStr(z.id)), spts, DENSITIES[z.density] || DENSITIES.high, ZONE_TYPES[z.type] || ZONE_TYPES.mixed, z.towers, opt || {});
+    z.layout = LAYOUT_VERSION;
+    // new ones spread evenly through the building order, so a half-built zone stays about as far along
+    const all = r.lots.map((t, i) => [i / n, t]).filter((x) => x[1]).concat(r.add.map((t, i) => [(i + 0.5) / r.add.length, t]));
+    z.towers = all.sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+    if (r.legacy) z.legacy = r.legacy;
+    covered.delete(z.id);
+    scheduleScan(300);
+    return r.lost;
+  }
+  // Every edit remembers the lot it was made on, so a new layout can put that building back first.
+  function stampEdits(z) {
+    if (!z.edits) return;
+    for (const fp of (z.towers || []).concat(z.legacy || [])) {
+      const e = lotEdit(z, fp);
+      if (e && !e.lot) e.lot = { ring: fp.ring, height: fp.height, lm: fp.lm, ov: fp.ov };
+    }
+  }
+  // The edited lots a new layout keeps as they are. A height limit makes a new signature tower, so the
+  // old one isn't kept there; its edit passes to the new one (remapEdits).
+  function pinnedLots(z) {
+    const out = [], old = new Set((z.legacy || []).map(editKey));
+    for (const [k, e] of Object.entries(z.edits || {})) {
+      if (!e.lot || old.has(k) || (e.lm && z.maxHeight)) continue;
+      const c = lotCenter(e.lot.ring);
+      if (!pointInPolygon(c, z.polygon) || lotTouchesProtected(z, e.lot.ring)) continue;
+      const fp = { ring: e.lot.ring, height: z.maxHeight && !e.h ? Math.min(e.lot.height, z.maxHeight) : e.lot.height };
+      if (e.lot.lm && !z.maxHeight) fp.lm = e.lot.lm;
+      if (e.lot.ov) fp.ov = e.lot.ov;
+      const nk = editKey(fp);
+      if (nk !== k) {
+        if (z.edits[nk]) continue;
+        z.edits[nk] = e;
+        delete z.edits[k];
+      }
+      out.push(fp);
+    }
+    return out;
+  }
+  // smallest plan each class starts from inside a block; from there it grows until it meets something
+  const FILL_SEED = { tower: [36, 32], mid: [22, 18], low: [14, 11] };
+  // how wide and deep a building on the street may get when it widens into its block
+  const WIDEN = { tower: [84, 70], mid: [90, 48], low: [36, 32] };
+  const FILL_TOP_M = 100; // buildings inside a block stay below the towers on the street
+  // keep, opt: work on these lots instead of making new ones (see fillZone); opt.pins: lots to keep in a new layout
+  function placeLots(z, poly, segs, kx, ky, rnd, spts, dens, type, keep, opt) {
+    const near = keep && opt.near;
     const c0 = centroid(poly);
     const M = (p) => [(p[0] - c0[0]) * kx, (p[1] - c0[1]) * ky];
     const LL = (x, y) => [+(c0[0] + x / kx).toFixed(6), +(c0[1] + y / ky).toFixed(6)];
@@ -1343,7 +1414,9 @@
       for (let x = Math.floor((o.cx - r) / LG); x <= Math.floor((o.cx + r) / LG); x++) for (let y = Math.floor((o.cy - r) / LG); y <= Math.floor((o.cy + r) / LG); y++) keys.push(x + ":" + y);
       return keys;
     };
-    const tryLot = (o) => {
+    // can lot o stand there? Notes its corners, station distance and airport height on it.
+    const fits = (o, self) => {
+      if (near && !self && !near(LL(o.cx, o.cy))) return false;
       const cs = corners(o);
       if (!cs.every((q) => pointInPolygon(q, polyM))) return false;
       if (airM.length && (cs.some((q) => inAnyRing(q, airM)) || inAnyRing([o.cx, o.cy], airM))) return false;
@@ -1354,13 +1427,75 @@
       // the airport surface over the lot (its lowest corner): too low to build means no lot
       const air = Math.min(zoneAirAt(z, LL(o.cx, o.cy)), ...cs.map((q) => zoneAirAt(z, LL(q[0], q[1]))));
       if (air < MIN_BUILD_H) return false;
-      const keys = lotKeys(o);
+      if (near && !self && lotTouchesProtected(z, cs.map((q) => LL(q[0], q[1])))) return false;
       const seen = new Set();
-      for (const k of keys) for (const q of lgrid.get(k) || []) if (!seen.has(q) && (seen.add(q), overlaps(o, q))) return false;
-      for (const k of keys) (lgrid.get(k) || lgrid.set(k, []).get(k)).push(o);
+      for (const k of lotKeys(o)) for (const q of lgrid.get(k) || []) if (q !== self && !seen.has(q) && (seen.add(q), overlaps(o, q))) return false;
       o.dmin = dmin;
       o.air = air;
       o.cs = cs;
+      return true;
+    };
+    const index = (o) => { for (const k of lotKeys(o)) { const g = lgrid.get(k) || lgrid.set(k, []).get(k); if (!g.includes(o)) g.push(o); } return o; };
+    const asLot = (ring, cls) => {
+      const [a, b, c] = ring.map(M), hu = Math.hypot(b[0] - a[0], b[1] - a[1]) / 2, hv = Math.hypot(c[0] - b[0], c[1] - b[1]) / 2;
+      return { cx: (a[0] + c[0]) / 2, cy: (a[1] + c[1]) / 2, hu, hv, ux: (b[0] - a[0]) / (2 * hu || 1), uy: (b[1] - a[1]) / (2 * hu || 1), cls: cls || "mid" };
+    };
+    const ringOf = (o) => closeRing(corners(o).map((q) => LL(q[0], q[1])));
+    const solid = [], lost = [];
+    let mine = null, oldLegacy = null; // the zone's lots (null: gone), and the old zones' buildings
+    if (keep) {
+      const cut = ((opt && opt.cut) || []).map(([a, b]) => ({ A: M(a), B: M(b) }));
+      const hit = (o) => cut.some((s) => segHitsLot(o, s, 6));
+      // pull walls in, one side at a time, until the street runs past; null if too little is left
+      const trim = (o) => {
+        let best = null;
+        for (let w = 0; w < 4; w++) {
+          const n = Object.assign({}, o), sg = w % 2 ? -1 : 1, area = o.hu * o.hv;
+          while (n.hu > 4 && n.hv > 4 && hit(n)) {
+            if (w < 2) (n.hu -= 0.5), (n.cx += sg * 0.5 * o.ux), (n.cy += sg * 0.5 * o.uy);
+            else (n.hv -= 0.5), (n.cx -= sg * 0.5 * o.uy), (n.cy += sg * 0.5 * o.ux);
+          }
+          if (hit(n) || Math.min(n.hu, n.hv) < Math.min(5, Math.min(o.hu, o.hv)) || n.hu * n.hv < area * 0.3) continue;
+          if (!best || n.hu * n.hv > best.hu * best.hv) best = n;
+        }
+        return best;
+      };
+      const seen = new Set(), clear = (fp) => {
+        const e = lotEdit(z, fp);
+        if (lotTouchesProtected(z, fp.ring) && !(e && e.mv && !lotTouchesProtected(z, lotRing(z, fp)))) return e && !e.gone && lost.push(fp), null;
+        if (!cut.length || (e && e.gone)) return fp;
+        const o = asLot(lotRing(z, fp)); // where it stands now, if the player moved or widened it
+        if (!hit(o)) return fp;
+        const n = trim(o);
+        if (!n) return e && !e.gone && lost.push(fp), null;
+        const nf = { ring: ringOf(n), height: fp.height, ov: Object.assign({ w: o.hu }, fp.ov) };
+        if (!nf.ov.seed) nf.ov.seed = hashRing(fp.ring);
+        if (fp.lm) nf.lm = fp.lm;
+        if (e) {
+          const ne = Object.assign({}, e, { at: round6(lotCenter(nf.ring)) });
+          delete ne.mv;
+          delete ne.ws;
+          delete ne.lot;
+          delete z.edits[editKey(fp)];
+          ne.pin = true; // still the player's building, even if moving it was the only edit
+          z.edits[editKey(nf)] = ne;
+        }
+        return nf;
+      };
+      mine = keep.map(clear);
+      if (z.legacy) oldLegacy = z.legacy.map(clear).filter(Boolean);
+    }
+    for (const t of mine ? mine : (opt && opt.pins) || []) {
+      if (!t) continue;
+      const e = lotEdit(z, t), o = index(asLot(t.ring, t.height > 45 ? "tower" : t.height > 17 ? "mid" : "low"));
+      o.fp = t;
+      o.fixed = !!(e || t.lm || !mine);
+      solid.push(o);
+      if (e && !e.gone && (e.ws || e.mv)) solid.push(Object.assign(index(asLot(lotRing(z, t))), { fixed: true }));
+    }
+    const tryLot = (o) => {
+      if (!fits(o)) return false;
+      for (const k of lotKeys(o)) (lgrid.get(k) || lgrid.set(k, []).get(k)).push(o);
       lots.push(o);
       return true;
     };
@@ -1368,7 +1503,7 @@
     // on a street as near the station as it fits. Each zone's landmark gets its own proportions: never
     // slimmer than 1:9 for its height and up to 1:5, on a plan from a deep block to a slab more than twice
     // as long as it is deep. Only where no such lot fits does it fall back to a slimmer one (1:14 at most).
-    if (z.maxHeight && (z.density === "high" || z.density === "district")) {
+    if (!keep && z.maxHeight && (z.density === "high" || z.density === "district")) {
       let cap = Math.min(z.maxHeight, MAX_BUILDING_M);
       if (z.heightCap) cap = Math.min(cap, z.heightCap);
       const least = Math.max(TOWER_MIN_WIDTH_M, cap / LANDMARK_SLENDER), sr = seededRandom(hashStr(z.id + ":sig"));
@@ -1400,15 +1535,14 @@
     }
     // walk both sides of every street: big roads first, they get first pick of the corners
     const order = S.map((s, i) => i).filter((i) => !S[i].transit).sort((i, j) => S[j].cl - S[i].cl || rnd() - 0.5);
-    for (const i of order) {
-      if (lots.length >= MAX_LOTS) break;
+    for (const i of keep && !near ? [] : order) {
       const s = S[i];
       const dx = s.B[0] - s.A[0], dy = s.B[1] - s.A[1], len = Math.hypot(dx, dy);
       if (len < P.f[0] * 0.8) continue;
       const ux = dx / len, uy = dy / len;
       for (const side of [1, -1]) {
         let t = rnd() * 3;
-        while (t < len - P.f[0] * 0.6 && lots.length < MAX_LOTS) {
+        while (t < len - P.f[0] * 0.6) {
           const here = distStation(s.A[0] + ux * t - uy * side * 20, s.A[1] + uy * t + ux * side * 20);
           let cls = lotClass(z, stM.length ? tierOf(here) : 0, rnd, stM.length ? here : null);
           let f = 0;
@@ -1461,7 +1595,7 @@
       }
     }
     // fill what is left inside big blocks with larger lots turned to the nearest street
-    for (let k = 0; k < 500 && lots.length < MAX_LOTS; k++) {
+    for (let k = 0; k < (keep ? 0 : 500); k++) {
       const p = [minX + rnd() * (maxX - minX), minY + rnd() * (maxY - minY)];
       if (!pointInPolygon(p, polyM)) continue;
       let best = null;
@@ -1482,18 +1616,174 @@
       }
       tryLot({ cx: p[0], cy: p[1], hu, hv, ux, uy, cls });
     }
+    // Then whatever is still empty: find the ground furthest from any street or building and fit the
+    // biggest building that goes there, over and over, until only alleys and small yards are left.
+    const frnd = seededRandom(hashStr(z.id + ":fill"));
+    // old buildings of a merged District that no new lot replaces
+    if (z.legacy && z.legacy.length) {
+      const olds = oldLegacy || z.legacy, zz = oldLegacy ? Object.assign({}, z, { legacy: olds }) : z;
+      const over = solid.filter((o) => o.fp).map((o) => o.fp).concat(lots.map((o) => ({ ring: ringOf(o) })));
+      legacyHits(zz, over).forEach((h0, i) => h0 === Infinity && solid.push(Object.assign(index(asLot(lotRing(z, olds[i]))), { fixed: true })));
+    }
+    const guard = zoneProtected(z).length > 0;
+    const ok = (o, self) => !(guard && lotTouchesProtected(z, ringOf(o))) && fits(o, self);
+    // Widen the buildings on the street into the empty ground behind and beside them, all at the same
+    // pace, so neighbours share it. Edited buildings and landmarks keep their size.
+    const walls = [];
+    for (const o of lots.concat(solid)) {
+      if (o.fixed || o.sig || (near && !near(LL(o.cx, o.cy)))) continue;
+      if (near && o.fp && o.fp.ov && o.fp.ov.w && !opt.widen) continue;
+      const [a, b] = WIDEN[o.cls], k = 0.75 + 0.25 * frnd(), m = o.cls === "low" && z.density === "low" ? 0.8 : 1;
+      const lim = o.hu >= o.hv ? [a * k * m, b * k * m] : [b * k * m, a * k * m];
+      o.was = o.hu;
+      for (let w = 0; w < 4; w++) {
+        const sg = w % 2 ? -1 : 1, q = w < 2 ? [o.cx + sg * o.hu * o.ux, o.cy + sg * o.hu * o.uy] : [o.cx - sg * o.hv * o.uy, o.cy + sg * o.hv * o.ux];
+        // the wall on the street stays where it is
+        if (![...nearSegs(q, 20)].some((i) => segDist(q, S[i]) < S[i].cl + 7)) walls.push({ o, w, sg, lim });
+      }
+    }
+    const moved = (o, w, sg, d) => {
+      const n = Object.assign({}, o);
+      if (w < 2) (n.hu += d / 2), (n.cx += (sg * d * o.ux) / 2), (n.cy += (sg * d * o.uy) / 2);
+      else (n.hv += d / 2), (n.cx -= (sg * d * o.uy) / 2), (n.cy += (sg * d * o.ux) / 2);
+      return n;
+    };
+    for (let open = walls; open.length; )
+      open = open.filter(({ o, w, sg, lim }) => {
+        const n = moved(o, w, sg, 1), a = w < 2 ? n.hu : n.hv, b = w < 2 ? n.hv : n.hu;
+        if (2 * a > lim[w < 2 ? 0 : 1] || a > 2.4 * b || !ok(moved(o, w, sg, 3), o)) return false; // an alley of 2 m stays
+        o.cx = n.cx; o.cy = n.cy; o.hu = n.hu; o.hv = n.hv;
+        o.grew = true;
+        index(o);
+        return true;
+      });
+    for (const o of lots) (o.cs = corners(o)), (o.dmin = distStation(o.cx, o.cy));
+    const nMain = near ? 0 : lots.length; // near a change, lots on the new street count as added ones
+    const C = Math.max(4, Math.sqrt(((maxX - minX) * (maxY - minY)) / 400000)), nx = Math.ceil((maxX - minX) / C), ny = Math.ceil((maxY - minY) / C);
+    const shut = new Uint8Array(nx * ny); // 1: street, building, water or outside
+    const stamp = (x0, y0, x1, y1, hit) => {
+      for (let j = Math.max(0, Math.floor((y0 - minY) / C)); j <= Math.min(ny - 1, Math.floor((y1 - minY) / C)); j++)
+        for (let i = Math.max(0, Math.floor((x0 - minX) / C)); i <= Math.min(nx - 1, Math.floor((x1 - minX) / C)); i++)
+          if (!shut[j * nx + i] && hit(minX + (i + 0.5) * C, minY + (j + 0.5) * C)) shut[j * nx + i] = 1;
+    };
+    stamp(minX, minY, maxX, maxY, (x, y) => !pointInPolygon([x, y], polyM) || (stM.length && tierOf(distStation(x, y)) < 0) || (z.water && z.water.length && isWater(z.water, LL(x, y))));
+    for (const s of S) stamp(Math.min(s.A[0], s.B[0]) - s.cl, Math.min(s.A[1], s.B[1]) - s.cl, Math.max(s.A[0], s.B[0]) + s.cl, Math.max(s.A[1], s.B[1]) + s.cl, (x, y) => segDist([x, y], s) < s.cl);
+    const stampLot = (o) => {
+      const r = o.hu + o.hv;
+      stamp(o.cx - r, o.cy - r, o.cx + r, o.cy + r, (x, y) => Math.abs((x - o.cx) * o.ux + (y - o.cy) * o.uy) <= o.hu && Math.abs(-(x - o.cx) * o.uy + (y - o.cy) * o.ux) <= o.hv);
+    };
+    lots.concat(solid).forEach(stampLot);
+    const turn = new Map();
+    // direction of the nearest street, remembered per 24 m square
+    const facing = (x, y) => {
+      const k = Math.floor(x / 24) + ":" + Math.floor(y / 24);
+      let u = turn.get(k);
+      if (!u) {
+        let best = null;
+        for (const i of nearSegs([x, y], 160)) {
+          const s = S[i], l = Math.hypot(s.B[0] - s.A[0], s.B[1] - s.A[1]);
+          if (s.transit || l < 1) continue;
+          const d = segDist([x, y], s);
+          if (!best || d < best.d) best = { d, u: [(s.B[0] - s.A[0]) / l, (s.B[1] - s.A[1]) / l] };
+        }
+        turn.set(k, (u = best ? best.u : [1, 0]));
+      }
+      return u;
+    };
+    const ALLEY = 1.5; // kept clear all round, so neighbours stand 3 m apart
+    // a strip under 40 m between two parallel roads (a median, a rail corridor, a slip road) stays clear
+    const between = (x, y) => {
+      const near = [];
+      for (const i of nearSegs([x, y], 20)) {
+        const s = S[i], dx = s.B[0] - s.A[0], dy = s.B[1] - s.A[1], t = clamp(((x - s.A[0]) * dx + (y - s.A[1]) * dy) / (dx * dx + dy * dy || 1), 0, 1);
+        const vx = s.A[0] + t * dx - x, vy = s.A[1] + t * dy - y, d = Math.hypot(vx, vy);
+        if (d < 20 && d > 0.1) near.push([vx / d, vy / d]);
+      }
+      return near.some((a, i) => near.some((b, j) => j > i && a[0] * b[0] + a[1] * b[1] < -0.9));
+    };
+    // push each wall out in turn until it meets something or the building is as big as it should get
+    const grow = (o, kind) => {
+      const big = kind === "low" && z.density !== "low" ? [34, 22] : kind === "low" ? [58, 34] : [96, 58];
+      const mx = [(big[0] * (0.6 + 0.4 * frnd())) / 2, (big[1] * (0.65 + 0.35 * frnd())) / 2];
+      if (o.hv > o.hu) mx.reverse();
+      const open = [true, true, true, true];
+      while (open.some(Boolean))
+        for (let w = 0; w < 4; w++) {
+          if (!open[w]) continue;
+          const along = w < 2, sg = w % 2 ? -1 : 1, n = Object.assign({}, o);
+          if (along) (n.hu += 1), (n.cx += sg * 1 * o.ux), (n.cy += sg * 1 * o.uy);
+          else (n.hv += 1), (n.cx -= sg * 1 * o.uy), (n.cy += sg * 1 * o.ux);
+          if (n.hu > mx[0] + ALLEY || n.hv > mx[1] + ALLEY || !ok(n)) open[w] = false;
+          else o = n;
+        }
+      return o;
+    };
+    for (const least of z.density === "low" ? [14, 9, 7] : [14, 10]) {
+      // distance from each empty cell to the nearest full one (two sweeps)
+      const D = new Float32Array(nx * ny);
+      const at = (i, j) => (i < 0 || j < 0 || i >= nx || j >= ny ? 0 : D[j * nx + i]);
+      for (let k = 0; k < D.length; k++) D[k] = shut[k] ? 0 : 1e6;
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const k = j * nx + i; if (D[k]) D[k] = Math.min(D[k], at(i - 1, j) + 1, at(i, j - 1) + 1, at(i - 1, j - 1) + 1.414, at(i + 1, j - 1) + 1.414); }
+      for (let j = ny - 1; j >= 0; j--) for (let i = nx - 1; i >= 0; i--) { const k = j * nx + i; if (D[k]) D[k] = Math.min(D[k], at(i + 1, j) + 1, at(i, j + 1) + 1, at(i + 1, j + 1) + 1.414, at(i - 1, j + 1) + 1.414); }
+      const cells = [];
+      for (let k = 0; k < D.length; k++) if (D[k] * C >= least) cells.push(k);
+      cells.sort((a, b) => D[b] - D[a] || a - b);
+      for (const k of cells) {
+        if (shut[k]) continue;
+        const x = minX + ((k % nx) + 0.5) * C, y = minY + (Math.floor(k / nx) + 0.5) * C, room = D[k] * C;
+        if (room < 20 && between(x, y)) continue;
+        const dst = distStation(x, y), cls = lotClass(z, stM.length ? Math.max(0, tierOf(dst)) : 0, frnd, stM.length ? dst : null);
+        const [ux, uy] = facing(x, y);
+        // no houses in the middle of a block, except in Low-Rise zones
+        const kinds = z.density === "low" ? (cls === "mid" ? ["mid", "low"] : ["low"]) : cls === "tower" ? ["tower", "mid"] : ["mid"];
+        for (const kind of kinds) {
+          const [f, d] = FILL_SEED[kind];
+          if (d / 2 > room + C) continue;
+          const o = [[f, d], [d, f]].map(([w, h2]) => ({ cx: x, cy: y, hu: w / 2 + ALLEY, hv: h2 / 2 + ALLEY, ux, uy, cls: kind })).find((x) => ok(x));
+          if (!o) continue;
+          const lot = grow(o, kind);
+          if (!tryLot(lot)) continue;
+          stampLot(lot);
+          lot.hu -= ALLEY;
+          lot.hv -= ALLEY;
+          lot.cs = corners(lot);
+          lot.inner = true;
+          break;
+        }
+      }
+    }
+    const inner = lots.splice(nMain).map((o) => {
+      const tier = stM.length ? tierOf(o.dmin) : 0;
+      const hgt = lotHeight(z, dens, type, tier, o.dmin, frnd, o.cls, o.air);
+      const fp = { key: o.dmin * (0.6 + 0.8 * frnd()), ring: closeRing(o.cs.map((q) => LL(q[0], q[1]))), height: Math.min(hgt, o.inner ? FILL_TOP_M : Infinity, z.maxHeight ? Math.max(6, Math.round(z.maxHeight * 0.85)) : Infinity, Math.round(Math.max(20, 2 * TOWER_MAX_SLENDER * Math.min(o.hu, o.hv)))) };
+      if (o.inner || o.grew) fp.ov = { w: o.inner ? 1 : +o.was.toFixed(1) };
+      return fp;
+    }).sort((a, b) => a.key - b.key);
+    if (keep) {
+      const wider = new Map();
+      for (const o of solid) if (o.grew) wider.set(o.fp, Object.assign({}, o.fp, { ring: ringOf(o), ov: Object.assign({ seed: hashRing(o.fp.ring), w: +o.was.toFixed(1) }, o.fp.ov) }));
+      return { lots: mine.map((t) => (t && wider.get(t)) || t), legacy: oldLegacy, add: inner.map(({ key, ...fp }) => fp), lost };
+    }
     // building starts near the station and spreads outward
     const out = lots.map((o) => ({ o, key: o.dmin * (0.6 + 0.8 * rnd()) }));
     out.sort((a, b) => a.key - b.key);
-    const res = out.map(({ o }) => {
+    const res = out.map(({ o, key }) => {
       const tier = stM.length ? tierOf(o.dmin) : 0;
       const ring = closeRing(o.cs.map((q) => LL(q[0], q[1])));
       const hgt = lotHeight(z, dens, type, tier, o.dmin, rnd, o.cls, o.air);
-      return { ring, height: Math.min(hgt, Math.round(Math.max(20, 2 * TOWER_MAX_SLENDER * Math.min(o.hu, o.hv)))), o: Object.assign({ tier }, o) }; // never pencil-thin
+      return { key, ring, height: Math.min(hgt, Math.round(Math.max(20, 2 * TOWER_MAX_SLENDER * Math.min(o.hu, o.hv)))), ov: o.grew ? { w: +o.was.toFixed(1) } : undefined, o: Object.assign({ tier }, o) }; // never pencil-thin
     });
     crownZone(z, res);
+    res.push(...inner);
+    res.sort((a, b) => a.key - b.key);
     res.sort((a, b) => (b.lm || 0) - (a.lm || 0)); // the signature tower goes up first
-    return res.map(({ ring, height, lm }) => (lm ? { ring, height, lm } : { ring, height }));
+    const tidy = ({ ring, height, lm, ov }) => Object.assign({ ring, height }, lm ? { lm } : null, ov ? { ov } : null);
+    if (opt && opt.pins && opt.pins.length) {
+      for (const fp of opt.pins) res.push(Object.assign({ key: distStation(...M(lotCenter(fp.ring))) }, fp));
+      res.sort((a, b) => a.key - b.key);
+      res.sort((a, b) => (b.lm || 0) - (a.lm || 0));
+    }
+    return res.map(tidy);
   }
   // A zone with a height limit gets one landmark tower that reaches it; the other towers stay
   // clearly below and taper off, so the skyline has a peak instead of a flat top.
@@ -1787,7 +2077,12 @@
       delete z.edits[k];
       taken.add(best);
     }
-    // a moved building stays where the player put it, unless that is a protected area by now
+    for (const e of Object.values(z.edits)) if (e.lot && !byKey.has(editKey(e.lot)) && !old.has(editKey(e.lot))) delete e.lot; // it stands on another lot now
+    movedOut(z);
+  }
+  // a moved building stays where the player put it, unless that is a protected area by now
+  function movedOut(z) {
+    if (!z.edits) return;
     for (const fp of z.towers.concat(z.legacy || [])) {
       const e = lotEdit(z, fp);
       if (!e || !e.mv || !lotTouchesProtected(z, lotRing(z, fp))) continue;
@@ -1888,12 +2183,13 @@
     };
     const greenRoof = (rg, top) => add(rg, top, top + 0.8, PART.green);
     const big = f.lu > 15 && f.lv > 12;
+    const luWas = ov && ov.w && !depth ? ov.w : f.lu; // its width before it widened into the block
 
     if (H < 45) {
       const low = H < 17;
       // A wide lot becomes a row of separate buildings (a deep one, a front and a back row), each
       // its own design and height, the way a street fills up plot by plot.
-      if (!depth && !(ov && ov.form) && f.lu > (low ? 14 : 28) && r() < (f.lu > 45 ? 0.7 : 0.4)) {
+      if (!depth && !(ov && ov.form) && luWas > (low ? 14 : 28) && r() < (luWas > 45 ? 0.7 : 0.4)) {
         const rows = f.lv > 24 && r() < 0.6 ? [[-1, -0.06], [0.06, 1]] : [[-1, 1]];
         rows.forEach(([v0, v1], ri) => {
           const plotM = low ? 9 + r() * 12 : 20 + r() * 28;
@@ -3444,10 +3740,11 @@
   }
   function zoneFootprints(z) {
     if (!z.towers) {
-      const placed = placeTowers(z);
+      const placed = placeTowers(z, pinnedLots(z));
       if (zoneProtected(z).length) z.streets = clipLines(z, z.streets);
       z.towers = redevelopOrder(z, placed.filter((t) => !lotTouchesProtected(z, t.ring)));
       remapEdits(z);
+      stampEdits(z);
       covered.delete(z.id);
       scheduleScan(300);
     }
@@ -3510,7 +3807,7 @@
     const add = (fp) => {
       if (lotGone(z, fp)) return;
       const o = lotOv(z, fp) || {}, seed = o.seed || (o.ws || o.mv ? hashRing(fp.ring) : 0);
-      out.push({ ring: lotRing(z, fp), height: lotH(z, fp), lm: fp.lm, ov: o.form || seed ? Object.assign({}, o.form ? { form: o.form } : null, seed ? { seed } : null) : null });
+      out.push({ ring: lotRing(z, fp), height: lotH(z, fp), lm: fp.lm, ov: o.form || seed || o.w ? Object.assign({}, o.form ? { form: o.form } : null, seed ? { seed } : null, o.w ? { w: o.w } : null) : null });
     };
     standingLegacy(z, t).forEach(add);
     const towers = zoneFootprints(z), p = newLotFrac(z, t);
@@ -4687,7 +4984,7 @@
       z.name + ": " + (z.model === "build" ? "demolition starts now, " + money(cost) + " committed." : "area rezoned for " + money(cost) + ". Developers can break ground in " + permitDays(z) + " days."),
       "success"
     );
-    openLists["card-" + z.id] = true; // a new zone's card starts open
+    openOnly(z.id);
     return { ok: true, zone: z };
   }
 
@@ -4884,7 +5181,16 @@
     // edited buildings keep their edits: they pass to the District's new lots on the same spots
     const carried = {};
     let nCarried = 0;
-    for (const g of info.group) for (const e of Object.values(g.edits || {})) if (e.at) carried["m" + nCarried++] = Object.assign({}, e);
+    for (const g of info.group) for (const e of Object.values(g.edits || {})) {
+      if (!e.at) continue;
+      const c = (carried["m" + nCarried++] = Object.assign({}, e));
+      if (!e.lot || e.gone) continue;
+      // it keeps its exact place and size in the District
+      c.lot = { ring: editRing(e.lot.ring, e).map(round6), height: e.h || e.lot.height, lm: e.lot.lm, ov: Object.assign({ seed: hashRing(e.lot.ring) }, e.lot.ov) };
+      c.at = round6(lotCenter(c.lot.ring));
+      delete c.mv;
+      delete c.ws;
+    }
     let spent = z.spent || 0, earned = z.earned || 0;
     for (const g of members) {
       g.mergedInto = z.id;
@@ -4944,7 +5250,7 @@
     emit();
     refreshMap(true);
     notify(z.name + " created from " + (members.length + 1) + " zones" + (info.cost > 0 ? " for " + money(info.cost) : "") + ".", "success");
-    openLists["card-" + z.id] = true; // a new zone's card starts open
+    openOnly(z.id);
     return { ok: true, zone: z };
   }
 
@@ -4966,9 +5272,11 @@
   }
 
   // drawing on the map
+  let asking = null; // the Ask button waiting for its confirmation
   let airWasShown = false;
   function setDraw(patch) {
     state.draw = Object.assign({}, state.draw, patch);
+    asking = null;
     emit();
     refreshDrawLayer();
     if (airShown() !== airWasShown) {
@@ -5022,25 +5330,67 @@
     const when = new Map(old.map((x) => [JSON.stringify(x.pts), x.t]));
     return pts.map((p) => ({ pts: p, t: when.has(JSON.stringify(p)) ? when.get(JSON.stringify(p)) : t }));
   }
+  const segsOf = (lines) => { const out = []; for (const l of lines) for (let i = 1; i < l.length; i++) out.push([l[i - 1], l[i]]); return out; };
+  const nearLines = (segs, m) => {
+    if (!segs.length) return () => false;
+    const kx = 111320 * Math.cos(segs[0][0][1] * RAD);
+    return (q) => segs.some(([a, b]) => segDistance(q, a, b, kx, 111320).d < m);
+  };
+  // Streets or protected areas changed: only the ground they touch does. Buildings a new street crosses
+  // are trimmed to its edge (or go, if too little is left), and freed land is built on. Everything else,
+  // edited buildings included, stays exactly as it is. Returns the edited buildings that had to go.
+  function reflowZone(z, was, freed) {
+    if (!z.towers || layoutStale(z)) return (z.towers = null), zoneFootprints(z), [];
+    if ((z.layout || 0) < LAYOUT_VERSION) fillZone(z);
+    const now = zoneUserStreets(z), id = (l) => JSON.stringify(l);
+    const had = new Set(was.map(id)), has = new Set(now.map(id));
+    const added = segsOf(now.filter((l) => !had.has(id(l)))), gone = segsOf(was.filter((l) => !has.has(id(l))));
+    const kx = 111320 * Math.cos(z.polygon[0][1] * RAD), onOld = nearLines(segsOf(was), 2);
+    // generated streets stay, except where a new one runs along them
+    const made = (z.streets || []).filter((l) => !l.every(onOld) || !l.slice(1).every((q, i) => onOld([(q[0] + l[i][0]) / 2, (q[1] + l[i][1]) / 2])));
+    const kept = [];
+    for (const l of made) {
+      const an = Math.atan2((l[l.length - 1][1] - l[0][1]) * 111320, (l[l.length - 1][0] - l[0][0]) * kx);
+      const along = added.filter(([a, b]) => Math.abs(Math.sin(Math.atan2((b[1] - a[1]) * 111320, (b[0] - a[0]) * kx) - an)) < 0.5);
+      kept.push(...(along.length ? cutLines([l], nearLines(along, 25)) : [l]));
+    }
+    if (freed && freed.length) kept.push(...cutLines(planStreets(z, z.polygon, roadSegmentsFor(z.polygon), kx, 111320), (q) => !inAnyRing(q, freed)));
+    z.streets = clipLines(z, kept.concat(now));
+    const line = nearLines(added.concat(gone), 60);
+    const near = (q) => line(q) || !!(freed && inAnyRing(q, freed));
+    const top = z.towers.find((t) => t.lm);
+    const lost = fillZone(z, { near, cut: added, widen: gone.length > 0 });
+    if (!lost) return (z.towers = null), zoneFootprints(z), [];
+    // the signature tower stood in the way: the tallest tower wide enough takes over
+    if (top && !z.towers.some((t) => t.lm)) {
+      const wide = (t) => Math.min(distM(t.ring[0], t.ring[1]), distM(t.ring[1], t.ring[2])) >= Math.max(TOWER_MIN_WIDTH_M, top.height / LANDMARK_SLENDER);
+      const next = z.towers.filter((t) => !lotEdit(z, t) && wide(t) && Math.min(...t.ring.map((q) => zoneAirAt(z, q))) >= top.height).sort((a, b) => b.height - a.height)[0];
+      if (next) z.towers[z.towers.indexOf(next)] = Object.assign({}, next, { height: top.height, lm: top.lm });
+    }
+    movedOut(z);
+    stampEdits(z);
+    return lost;
+  }
+  const lostNote = (n) => (n ? " " + n + (n === 1 ? " edited building was" : " edited buildings were") + " in the way and had to go." : "");
   function saveStreets() {
     finishStreet();
     const d = state.draw;
     const L = state.ledger;
     if (!L) return cancelDrawing();
     const t = nowT();
-    const before = new Map(liveZones(L).map((z) => [z.id, JSON.stringify(zoneUserStreets(z))]));
+    const before = new Map(liveZones(L).map((z) => [z.id, zoneUserStreets(z)]));
     L.userStreets = keepTimes(L.userStreets || [], d.lines.filter((l) => l.length >= 2).map(roundPts), t);
     cityChanged();
     const redone = [];
+    let lost = 0;
     for (const z of liveZones(L))
-      if (JSON.stringify(zoneUserStreets(z)) !== before.get(z.id)) {
-        z.towers = null;
-        zoneFootprints(z);
+      if (JSON.stringify(zoneUserStreets(z)) !== JSON.stringify(before.get(z.id))) {
+        lost += reflowZone(z, before.get(z.id)).length;
         redone.push(z.name);
       }
     saveLedger();
     cancelDrawing();
-    notify(L.userStreets.length + (L.userStreets.length === 1 ? " street" : " streets") + " saved" + (redone.length ? "; " + redone.join(", ") + " laid out again around them." : ". Zones you draw over them will use them."));
+    notify(L.userStreets.length + (L.userStreets.length === 1 ? " street" : " streets") + " saved" + (redone.length ? "; " + "buildings along them adjusted in " + redone.join(", ") + "." + lostNote(lost) : ". Zones you draw over them will use them."));
   }
   function saveProtected() {
     finishArea();
@@ -5072,7 +5422,8 @@
     const L = state.ledger;
     const t = nowT();
     // work out each zone's new room first, so nothing changes if one can't be done
-    const prev = L.protected;
+    const prev = L.protected, left = new Set(next.map((x) => JSON.stringify(x.pts)));
+    const freed = (prev || []).map((x) => x.pts).filter((p) => !left.has(JSON.stringify(p)));
     L.protected = next;
     cityChanged();
     const plan = [];
@@ -5102,8 +5453,8 @@
       z.openCap = openCap;
       const r = resizeZone(z, want, t, "build on that land again");
       z.protectFrac = frac;
-      z.towers = null;
-      zoneFootprints(z);
+      const lost = reflowZone(z, zoneUserStreets(z), freed).length;
+      if (lost) notes.push(lost + (lost === 1 ? " edited building was" : " edited buildings were") + " on that land and had to go");
       if (r) notes.push(z.name + " room " + fmt(oldCap) + " \u2192 " + fmt(r.cap) + (r.paid ? " (" + money(r.paid) + ")" : r.refund ? " (" + money(r.refund) + " back)" : ""));
     }
     saveLedger();
@@ -5977,7 +6328,7 @@
     if (!z) return;
     const fp = findLot(z, key);
     const e = Object.assign({}, (z.edits || {})[key], patch);
-    if (fp) (e.at = round6(lotCenter(fp.ring))), fp.lm ? (e.lm = true) : delete e.lm;
+    if (fp) (e.at = round6(lotCenter(fp.ring))), (e.lot = { ring: fp.ring, height: fp.height, lm: fp.lm, ov: fp.ov }), fp.lm ? (e.lm = true) : delete e.lm;
     if (!e.form) delete e.form;
     if (!e.h || (fp && Math.abs(e.h - fp.height) < 0.5)) delete e.h;
     if (!e.ws || Math.abs(e.ws - 1) < 0.001) delete e.ws;
@@ -6035,12 +6386,13 @@
   const Btn = UI.Button || "button";
   const ACTIVE = { backgroundColor: "rgb(233, 233, 233)", color: "rgb(17, 17, 17)" };
   const INACTIVE = { backgroundColor: "rgb(53, 53, 53)", color: "rgb(220, 220, 220)" };
+  const DANGER = { backgroundColor: "rgb(185, 40, 40)", color: "rgb(255, 255, 255)" };
   const Label = (text) => h("p", { className: "text-sm text-muted-foreground" }, text);
   const Small = (text) => h("p", { className: "text-xs text-muted-foreground" }, text);
 
   // A full-width button: light when selected / primary, dark otherwise.
   function Opt(props) {
-    return h(Btn, { style: Object.assign({}, props.active ? ACTIVE : INACTIVE, props.disabled ? { opacity: 0.35 } : null), className: "w-full " + (props.className || ""), disabled: props.disabled, title: props.title, onClick: props.onClick }, props.children);
+    return h(Btn, { style: Object.assign({}, props.danger ? DANGER : props.active ? ACTIVE : INACTIVE, props.disabled ? { opacity: 0.35 } : null), className: "w-full " + (props.className || ""), disabled: props.disabled, title: props.title, onClick: props.onClick }, props.children);
   }
   function Choice(props) {
     const cols = props.options.length >= 5 ? "grid grid-cols-3 gap-2" : props.options.length >= 4 ? "grid grid-cols-2 gap-2" : props.options.length >= 3 ? "grid grid-cols-3 gap-2" : props.options.length === 2 ? "grid grid-cols-2 gap-2" : "flex flex-col gap-2";
@@ -6067,8 +6419,23 @@
     );
   }
   function OnOff(props) {
-    return h(Opt, { active: !!props.value, onClick: () => props.onChange(!props.value) }, props.label + ": " + (props.value ? "On" : "Off"));
+    if (!UI.Switch) return h(Opt, { active: !!props.value, onClick: () => props.onChange(!props.value) }, props.label + ": " + (props.value ? "On" : "Off"));
+    return h("label", { className: "flex items-center justify-between gap-2 text-sm cursor-pointer" }, h("span", null, props.label), h(UI.Switch, { checked: !!props.value, onCheckedChange: (v) => props.onChange(!!v) }));
   }
+  // A button that spends money or can't be undone: the first click only shows what it does.
+  function Ask(props) {
+    if (asking !== props.id) return h(Opt, { disabled: props.disabled, onClick: () => ((asking = props.id), emit()) }, props.label);
+    return h(
+      "div",
+      { className: "flex flex-col gap-2 rounded border p-2" },
+      Small(props.text),
+      h("div", { className: "grid grid-cols-2 gap-2" },
+        h(Opt, { active: true, danger: props.danger, onClick: () => ((asking = null), props.onYes(), emit()) }, props.yes),
+        h(Opt, { onClick: () => ((asking = null), emit()) }, "Cancel"))
+    );
+  }
+  // Instructions as a few short lines
+  const Steps = (lines) => h("div", { className: "flex flex-col gap-1" }, lines.filter(Boolean).map((t, i) => h("p", { key: i, className: "text-sm text-muted-foreground" }, "\u2022 " + t)));
   // Height limit: a slider from 60 m to 1,000 m plus No limit. On a zone it changes only on Apply
   // (each change re-plans the lots and may cost or refund); while drawing a zone it applies at once.
   function BuildingEditor(props) {
@@ -6162,6 +6529,12 @@
     );
   }
   const openLists = { zones: true, sites: false }; // remembered while the game runs
+  // a new zone's card opens and the others fold up
+  function openOnly(id) {
+    for (const k of Object.keys(openLists)) if (k.startsWith("card-")) openLists[k] = false;
+    openLists["card-" + id] = true;
+    emit();
+  }
   function Expander(props) {
     const [open, setOpen] = React.useState(openLists[props.id] !== undefined ? openLists[props.id] : props.defaultOpen !== false);
     const toggle = () => {
@@ -6182,6 +6555,12 @@
   function Stats(items) {
     const list = items.filter(Boolean);
     return h("div", { style: { display: "grid", gap: "0.5rem", gridTemplateColumns: "repeat(" + Math.min(4, list.length) + ", minmax(0, 1fr))" } }, list.map((it, i) => h(React.Fragment, { key: i }, Stat(it[0], it[1]))));
+  }
+  // rows of [label, last day, total, is part of the rows above]
+  function Totals(rows) {
+    const cell = (text, right, cls) => h("span", { className: cls, style: right ? { textAlign: "right", whiteSpace: "nowrap" } : null }, text);
+    const line = (key, a, b, c, cls, sub) => h("div", { key, className: "px-2 py-1 " + (key ? "border-t" : ""), style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) 4.5rem 4.5rem", gap: "0.5rem", alignItems: "center" } }, cell(a, false, "text-xs text-muted-foreground" + (sub ? " pl-3" : "")), cell(b, true, cls), cell(c, true, cls));
+    return h("div", { className: "flex flex-col rounded border" }, line(0, "", "Last day", "Total", "text-xs text-muted-foreground"), rows.filter(Boolean).map((r, i) => line(i + 1, r[0], r[1], r[2], r[3] ? "text-xs text-muted-foreground" : "text-sm font-medium", r[3])));
   }
   function Divider() {
     return h("hr", { className: "border-muted my-1" });
@@ -6205,16 +6584,11 @@
           h(Opt, { active: true, disabled: !state.ready, onClick: () => startStreets(null) }, "Draw Streets" + (cityList("userStreets").length ? " (" + cityList("userStreets").length + ")" : "")),
           h(Opt, { active: true, disabled: !state.ready, onClick: () => startProtect(null) }, "Protect Areas" + (cityList("protected").length ? " (" + cityList("protected").length + ")" : ""))
         ),
-        // the map layers, and (only while they're shown) the airport colours
-        h(
-          "div",
-          { className: state.settings.showOverlay && runways.list && runways.list.length ? "grid grid-cols-2 gap-2" : "flex flex-col gap-2" },
-          h(OnOff, { label: "TOD on Map", value: state.settings.showOverlay, onChange: (v) => setSetting("showOverlay", v) }),
-          state.settings.showOverlay && runways.list && runways.list.length ? h(Opt, { active: !!state.settings.showAirport, onClick: () => setSetting("showAirport", !state.settings.showAirport) }, (state.settings.showAirport ? "Hide" : "Show") + " Airport Heights") : null
-        ),
+        h(OnOff, { label: "Show TOD on the map", value: state.settings.showOverlay, onChange: (v) => setSetting("showOverlay", v) }),
+        state.settings.showOverlay && runways.list && runways.list.length ? h(OnOff, { label: "Show airport height limits", value: !!state.settings.showAirport, onChange: (v) => setSetting("showAirport", v) }) : null,
         airShown() ? h(AirLegend) : null,
         state.ledger && liveZones(state.ledger).length ? h(Opt, { disabled: !state.ready, onClick: startPickBuilding }, "Edit a Building") : null,
-        state.ledger && liveZones(state.ledger).length ? h(Opt, { disabled: !state.ready, onClick: startPickDelete }, "Delete a Zone") : null
+        state.ledger && (liveZones(state.ledger).length || (state.ledger.protected || []).length) ? h(Opt, { disabled: !state.ready, onClick: startPickDelete }, "Delete a Zone or Protected Area") : null
       );
     if (d.phase === "pickBuilding") {
       const sb = selectedBuilding();
@@ -6228,7 +6602,7 @@
           "div",
           { className: "flex flex-col gap-2 rounded border p-2" },
           Small("Remove this protected area? New buildings can go up there again, and zones that cover it get that land back (a funded zone pays to build on it). Save afterwards to keep it."),
-          h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: () => deleteProtected(pi) }, "Remove"), h(Opt, { onClick: () => (setDraw({ zoneId: null }), refreshDrawLayer()) }, "Pick Another")),
+          h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { danger: true, onClick: () => deleteProtected(pi) }, "Remove"), h(Opt, { onClick: () => (setDraw({ zoneId: null }), refreshDrawLayer()) }, "Pick Another")),
           h(Opt, { onClick: cancelDrawing }, "Cancel")
         );
       const z = d.zoneId && state.ledger && state.ledger.zones[d.zoneId];
@@ -6238,7 +6612,7 @@
         "div",
         { className: "flex flex-col gap-2 rounded border p-2" },
         Small("Delete " + z.name + "? Its buildings, the people it added and the people who moved in go away, and the game's old buildings come back. Money spent is not refunded. Save afterwards to keep it."),
-        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: () => deleteZone(z.id) }, "Delete"), h(Opt, { onClick: () => (setDraw({ zoneId: null }), refreshDrawLayer()) }, "Pick Another")),
+        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { danger: true, onClick: () => deleteZone(z.id) }, "Delete"), h(Opt, { onClick: () => (setDraw({ zoneId: null }), refreshDrawLayer()) }, "Pick Another")),
         h(Opt, { onClick: cancelDrawing }, "Cancel")
       );
     }
@@ -6248,10 +6622,11 @@
         { className: "flex flex-col gap-2" },
         h("p", { className: "text-sm" }, "Draw Streets"),
         d.erase
-          ? Label("Click a street to erase it (it turns red under the cursor). (" + d.lines.length + " streets)")
-          : Label("Draw anywhere, inside a zone or where you plan one. Click to lay out a street; double-click to end it and start another. Right-click or Backspace removes the last point. Zones your streets cross are laid out again. (" + d.lines.length + " streets" + (d.verts.length ? ", drawing one with " + d.verts.length + " points" : "") + ")"),
-        h(OnOff, { label: "Auto grid: fill open land in zones with streets", value: autoStreetsOn(), onChange: (v) => setSetting("autoStreets", v) }),
-        Small(autoStreetsOn() ? "Open land your streets don't reach gets a generated grid." : "Only your streets: zones laid out from now on get no generated grid."),
+          ? Steps(["Click a street to erase it. It turns red under the cursor."])
+          : Steps(["Click to lay out a street, anywhere on the map.", "Double-click to end it and start another.", "Right-click or Backspace removes the last point."]),
+        Small(d.lines.length + " street" + (d.lines.length === 1 ? "" : "s") + (d.verts.length ? ", drawing one with " + d.verts.length + " points" : "") + ". Only buildings along your streets change when you save."),
+        h(OnOff, { label: "Auto grid", value: autoStreetsOn(), onChange: (v) => setSetting("autoStreets", v) }),
+        Small(autoStreetsOn() ? "Open land in zones that your streets don't reach gets a generated grid." : "Zones laid out from now on only get the streets you draw."),
         h(Opt, { active: true, onClick: saveStreets }, "Save Streets"),
         h("div", { className: "grid grid-cols-2 gap-2" },
           h(Opt, { active: !!d.erase, disabled: !d.lines.length && !d.erase, onClick: () => (finishStreet(), setDraw({ erase: !d.erase, hoverLine: -1, hover: null }), refreshDrawLayer()) }, d.erase ? "Done Erasing" : "Erase Streets"),
@@ -6265,7 +6640,8 @@
         "div",
         { className: "flex flex-col gap-2" },
         h("p", { className: "text-sm" }, "Protect Areas"),
-        Label("Outline parks or historic blocks to keep as they are, anywhere: click around one, double-click to close it, then outline the next. No zone builds there and growth skips them; zones over them get less room to match. Right-click or Backspace removes the last point. (" + d.lines.length + " areas" + (d.verts.length ? ", outlining one with " + d.verts.length + " points" : "") + ")"),
+        Steps(["Click around a park or block to keep it as it is.", "Double-click to close it, then outline the next.", "Right-click or Backspace removes the last point."]),
+        Small(d.lines.length + " area" + (d.lines.length === 1 ? "" : "s") + (d.verts.length ? ", outlining one with " + d.verts.length + " points" : "") + ". Nothing is built there, so zones over them get less room."),
         h(Opt, { active: true, onClick: saveProtected }, "Save Protected Areas"),
         h("div", { className: "grid grid-cols-3 gap-2" }, h(Opt, { disabled: d.verts.length < 3, onClick: finishArea }, "Close Area"), h(Opt, { disabled: !d.verts.length && !d.lines.length, onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Cancel")),
         d.lines.length ? h(Opt, { onClick: () => setDraw({ lines: [], verts: [] }) }, "Remove All Protected Areas") : null
@@ -6275,7 +6651,9 @@
       return h(
         "div",
         { className: "flex flex-col gap-2" },
-        Label("Click points to outline the zone. It has to reach within 800 m of a station; rings show 400, 800 and 1,200 m. Right-click or Backspace removes the last point. Double-click or press Finish. (" + d.verts.length + " points)"),
+        h("p", { className: "text-sm" }, "Draw Zone"),
+        Steps(["Click around the area you want to build up.", "It has to reach within 800 m of a station. The rings show 400, 800 and 1,200 m.", "Double-click or press Finish to close it.", "Right-click or Backspace removes the last point."]),
+        Small(d.verts.length + " point" + (d.verts.length === 1 ? "" : "s")),
         h(Opt, { active: true, disabled: d.verts.length < 3, onClick: finishShape }, "Finish"),
         airShown() ? h(AirLegend) : null,
         h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: !d.verts.length, onClick: () => setDraw({ verts: d.verts.slice(0, -1) }) }, "Undo Point"), h(Opt, { onClick: cancelDrawing }, "Cancel"))
@@ -6297,11 +6675,11 @@
       "div",
       { className: "flex flex-col gap-2" },
       h("p", { className: "text-sm" }, (p.station.name || "Station") + (p.density === "district" ? " District" : " TOD")),
-      Small(
-        "Reaches " + p.stationNames.length + " station" + (p.stationNames.length === 1 ? "" : "s") + " (" + p.stationNames.slice(0, 4).join(", ") + (p.stationNames.length > 4 ? "…" : "") + ") on " + p.lines + " line" + (p.lines === 1 ? "" : "s") +
-          ". Hub score: building pace ×" + hub.pace + ", capacity ×" + hub.cap + "."
-      ),
-      Small(TIERS.map((tr, i) => pct(p.tierArea[i]) + "% " + tr.label).join(" · ") + (p.tierArea[3] - p.airportArea - p.waterArea > 1 ? " · " + pct(p.tierArea[3] - p.airportArea - p.waterArea) + "% beyond 1,200 m (adds nothing)" : "") + (p.waterArea > 1 ? " · " + pct(p.waterArea) + "% water (nothing is built there)" : "")),
+      Stats([
+        ["Room for", fmt(p.capacity) + " people"],
+        ["Cost", money(cost)],
+        p.model === "build" ? ["Finished in", demoDays(p) + conDays(p) + " days"] : ["Starts in", permitDays(p) + " days"],
+      ]),
       p.airportArea > 1 || p.heightCap || p.airMin != null
         ? Small(
             (p.airportArea > 1 ? pct(p.airportArea) + "% is airport land, which stays as it is. " : "") +
@@ -6312,7 +6690,6 @@
                 : "")
           )
         : null,
-      Small((p.areaM2 / 10000).toFixed(1) + " ha · today " + fmt(p.existingR) + " residents, " + fmt(p.existingJ) + " jobs · room for about +" + fmt(p.capacity) + " people when built"),
       h(Choice, {
         label: "Density",
         value: p.density,
@@ -6324,11 +6701,7 @@
         })),
         onChange: (v) => update({ density: v }),
       }),
-      Small(
-        DENSITIES[p.density].blurb + ". Adds " + (zoneShare(p.density, p.effArea, p.lines) * 100).toFixed(2) + "% of the city's population (" + fmt(p.capacity) + "), from the land near stations, the hub score and the city's growth rate." +
-          (p.lines < 2 ? " More lines here would fill it faster and fit more people." : "") +
-          (p.lines < 3 ? " Districts need 3+ lines (or merge nearby zones covering 2+)." : "")
-      ),
+      Small(DENSITIES[p.density].blurb + "." + (p.lines < 3 ? " Districts need 3+ lines, or nearby zones covering 2+ to merge." : "")),
       p.density === "high" || p.density === "district"
         ? h(LimitSlider, { key: "lim-new", label: "Height limit" + (p.maxHeight ? " (capacity ×" + limitFactor(p.density, p.maxHeight).toFixed(2) + ")" : ""), value: p.maxHeight || null, live: true, onApply: (v) => update({ maxHeight: v }) })
         : null,
@@ -6345,8 +6718,8 @@
       }),
       Small(
         p.model === "rezone"
-          ? money(cost) + " in planning fees. " + (p.density === "district" ? "A " : "Developers break ground after ") + permitDays(p) + (p.density === "district" ? "-day master plan, then phased building" : " days") + " at a pace set by ridership, city growth and the hub score. No direct income: private developers keep the rents, you earn from the extra riders' fares."
-          : money(cost) + " up front. " + demoDays(p) + " days of demolition, then about " + conDays(p) + " days of construction" + (p.density === "district" ? " in 3 phases" : "") + ((p.lines || 1) <= 1 && p.density === "high" ? ". Towers away from a hub cost 30% more and fill slower" : "") + ". Rents here are about $" + Math.round(rentRate(p).day) + " per person a day (" + rentArea(rentRate(p).area) + "), or " + money(p.capacity * rentRate(p).day) + " a day when full."
+          ? "A one-time fee. Private developers build it" + (p.density === "district" ? " in phases" : "") + " after " + permitDays(p) + " days of permits, faster with more riders and lines. They keep the rent; you earn the extra fares."
+          : "You pay for all of it now: " + demoDays(p) + " days of demolition, then " + conDays(p) + " of construction" + (p.density === "district" ? " in 3 phases" : "") + ". You collect the rent, about " + money(p.capacity * rentRate(p).day) + " a day when full." + ((p.lines || 1) <= 1 && p.density === "high" ? " Towers at a one-line stop cost 30% more and fill slower." : "")
       ),
       h(
         Opt,
@@ -6360,7 +6733,19 @@
         },
         "Create Zone (" + money(cost) + ")"
       ),
-      h(Opt, { onClick: cancelDrawing }, "Cancel")
+      h(Opt, { onClick: cancelDrawing }, "Cancel"),
+      h(
+        Expander,
+        { id: "proposal", title: "details", defaultOpen: false },
+        Small(
+          "Reaches " + p.stationNames.length + " station" + (p.stationNames.length === 1 ? "" : "s") + " (" + p.stationNames.slice(0, 4).join(", ") + (p.stationNames.length > 4 ? "…" : "") + ") on " + p.lines + " line" + (p.lines === 1 ? "" : "s") +
+            ". Because of its lines it fills ×" + hub.pace + " as fast and holds ×" + hub.cap + " as many people as a one-line stop."
+        ),
+        Small(TIERS.map((tr, i) => pct(p.tierArea[i]) + "% " + tr.label).join(" · ") + (p.tierArea[3] - p.airportArea - p.waterArea > 1 ? " · " + pct(p.tierArea[3] - p.airportArea - p.waterArea) + "% beyond 1,200 m (adds nothing)" : "") + (p.waterArea > 1 ? " · " + pct(p.waterArea) + "% water (nothing is built there)" : "")),
+        Small((p.areaM2 / 10000).toFixed(1) + " ha · today " + fmt(p.existingR) + " residents, " + fmt(p.existingJ) + " jobs"),
+        Small("That room is " + (zoneShare(p.density, p.effArea, p.lines) * 100).toFixed(2) + "% of the city's population, set by the land near stations, the lines that stop there and the city's growth rate."),
+        Small("Rents here are about $" + Math.round(rentRate(p).day) + " per person a day (" + rentArea(rentRate(p).area) + ").")
+      )
     );
   }
 
@@ -6377,18 +6762,18 @@
     const accel = accelInfo(z, t);
     // the card folds down to its header, status and progress bar; opening it also shows the zone on the map
     const key = "card-" + z.id;
-    const [open, setOpen] = React.useState(openLists[key] !== undefined ? openLists[key] : false);
+    const open = !!openLists[key];
     const toggle = () => {
       openLists[key] = !open;
-      setOpen(!open);
+      emit();
       if (!open) flyTo(z.center);
     };
     const summary = [
       h(
         "div",
-        { key: "head", className: "flex justify-between gap-2 cursor-pointer", title: open ? "Hide details" : "Show details and fly to the zone", onClick: toggle },
-        h("span", { className: "text-sm truncate" }, (open ? "\u25BE " : "\u25B8 ") + z.name),
-        h("span", { className: "text-xs text-muted-foreground whitespace-nowrap" }, (z.model === "build" ? "Funded · " : "Rezoned · ") + (DENSITIES[z.density] || DENSITIES.high).label + " · " + (ZONE_TYPES[z.type] || ZONE_TYPES.mixed).label + " · " + (z.lines || 1) + (z.lines > 1 ? " lines" : " line"))
+        { key: "head", className: "flex flex-col cursor-pointer", title: open ? "Hide details" : "Show details and fly to the zone", onClick: toggle },
+        h("span", { className: "text-sm font-medium truncate" }, (open ? "\u25BE " : "\u25B8 ") + z.name),
+        h("span", { className: "text-xs text-muted-foreground" }, (z.model === "build" ? "Funded · " : "Rezoned · ") + (DENSITIES[z.density] || DENSITIES.high).label + " · " + (ZONE_TYPES[z.type] || ZONE_TYPES.mixed).label + " · " + (z.lines || 1) + (z.lines > 1 ? " lines" : " line"))
       ),
       h(React.Fragment, { key: "stage" }, Small(stage.text + (built > 0 ? " · " + Math.round((100 * occ) / built) + "% occupied" : "") + (day.r + day.j > 0 ? " · +" + fmt(day.r + day.j) + " people last day" : ""))),
       UI.Progress ? h(UI.Progress, { key: "bar", value: Math.round((100 * built) / z.capacity), className: "h-1" }) : null,
@@ -6403,16 +6788,39 @@
       Small("So far: +" + fmt(z.occR) + " residents · +" + fmt(z.occJ) + " jobs of " + fmt(z.capacity) + " · spent " + money(z.spent || 0) + (z.earned > 0 ? " · earned " + money(z.earned) : "")),
       Small("Rent: " + (z.model === "build" ? "" : "none while rezoned. Funded, it would be ") + "$" + Math.round(rate.day) + " per person a day (" + rentArea(rate.area) + ")"),
       // @dev-start
-      h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { onClick: () => advanceZone(z.id, 14) }, "Skip 14 Days"), h(Opt, { onClick: () => completeZone(z.id) }, "Finish Now")),
+      h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { onClick: () => advanceZone(z.id, 14) }, "Test: +14 Days"), h(Opt, { onClick: () => completeZone(z.id) }, "Test: Finish")),
       // @dev-end
-      accel ? h(Opt, { onClick: () => accelerateZone(z.id) }, (accel.permits ? accel.label + ": Start " + accel.shown + " Sooner" : "Skip Ahead " + ACCEL_DAYS + " Days: " + accel.label) + " (" + money(accel.cost) + ")") : null,
-      canFund ? h(Opt, { onClick: () => fundZone(z.id) }, "Fund Construction (" + money(zoneFundCost(z, t)) + ")") : null,
-      mi && mi.ok ? h(Opt, { onClick: () => mergeZones(z.id) }, "Merge " + mi.group.length + " Nearby Zones into a District (" + (mi.cost > 0 ? money(mi.cost) : "free") + ")") : null,
-      mi && mi.ok ? Small("Every zone keeps its outline. Together they'd have room for " + fmt(mi.capacity) + " people" + (mi.capacity > mi.planned ? ", up from " + fmt(mi.planned) : "") + ".") : null,
+      accel
+        ? h(Ask, {
+            id: "accel-" + z.id,
+            label: (accel.permits ? accel.label : "Skip " + ACCEL_DAYS + " Days") + " (" + money(accel.cost) + ")",
+            text: accel.permits ? "Building can start now, " + accel.shown + " sooner, for " + money(accel.cost) + "." : accel.label + " move this zone " + accel.shown + " ahead for " + money(accel.cost) + ". The rest of the game doesn't skip.",
+            yes: "Pay " + money(accel.cost),
+            onYes: () => accelerateZone(z.id),
+          })
+        : null,
+      canFund
+        ? h(Ask, {
+            id: "fund-" + z.id,
+            label: "Fund Construction (" + money(zoneFundCost(z, t)) + ")",
+            text: "You pay " + money(zoneFundCost(z, t)) + " to build the rest of this zone yourself, and collect its rent: about " + money(z.capacity * rate.day) + " a day when full. This can't be undone.",
+            yes: "Pay " + money(zoneFundCost(z, t)),
+            onYes: () => fundZone(z.id),
+          })
+        : null,
+      mi && mi.ok
+        ? h(Ask, {
+            id: "merge-" + z.id,
+            label: "Merge " + mi.group.length + " Zones (" + (mi.cost > 0 ? money(mi.cost) : "free") + ")",
+            text: "Turns " + mi.group.map((g) => g.name).join(", ") + " into one District with room for " + fmt(mi.capacity) + " people" + (mi.capacity > mi.planned ? ", up from " + fmt(mi.planned) : "") + ". Every zone keeps its outline. This can't be undone.",
+            yes: mi.cost > 0 ? "Pay " + money(mi.cost) : "Merge",
+            onYes: () => mergeZones(z.id),
+          })
+        : null,
       nearby.length > 1 || nearby.some((o) => mergeSkip.has(z.id + ">" + o.id))
         ? h(
             Expander,
-            { id: "merge-" + z.id, title: "zones to merge", defaultOpen: false },
+            { id: "merge-" + z.id, title: "which zones to merge", defaultOpen: false },
             nearby.map((o) => {
               const k = z.id + ">" + o.id, on = !mergeSkip.has(k);
               return h(OnOff, { key: o.id, label: o.name, value: on, onChange: (v) => (v ? mergeSkip.delete(k) : mergeSkip.add(k), emit()) });
@@ -6422,25 +6830,27 @@
       h(
         "div",
         { className: "grid grid-cols-2 gap-2" },
-        h(Opt, { disabled: state.draw.phase !== "idle", onClick: () => startStreets(z.id) }, (zoneUserStreets(z).length ? "Edit Streets (" + zoneUserStreets(z).length + ")" : "Draw Streets") + (z.streets && z.streets.length ? " · " + z.streets.length + " new" : "")),
+        h(Opt, { disabled: state.draw.phase !== "idle", onClick: () => startStreets(z.id) }, (zoneUserStreets(z).length ? "Edit Streets (" + zoneUserStreets(z).length + ")" : "Draw Streets")),
         h(Opt, { disabled: state.draw.phase !== "idle", onClick: () => startProtect(z.id) }, zoneProtected(z).length ? "Protected Areas (" + zoneProtected(z).length + ")" : "Protect Areas")
       ),
       h(
         Expander,
-        { id: "zone-" + z.id, title: "options", defaultOpen: false },
+        { id: "zone-" + z.id, title: "rename, delete and more", defaultOpen: false },
         h(NameField, { key: "name-" + z.id, zone: z }),
         z.density === "high" || z.density === "district"
           ? h(LimitSlider, { key: "lim-" + z.id + "-" + (z.maxHeight || 0), label: "Height limit" + (z.model === "build" ? " (raising it costs, lowering refunds unbuilt space)" : ""), value: z.maxHeight || null, onApply: (v) => setZoneMaxHeight(z.id, v) })
           : null,
         mi && !mi.ok ? Small(mi.group.length + " zones are within 400 m of each other. " + (mi.an.heightCap ? "They can't become a District: it would be within " + AIRPORT_LIMIT_M / 1000 + " km of an airport." : "A District needs 2+ lines in the combined area (now " + mi.an.lines + ").")) : null,
-        built < z.capacity ? h(Opt, { onClick: () => stopZone(z.id) }, "Stop Development") : null,
+        built < z.capacity
+          ? h(Ask, { id: "stop-" + z.id, label: "Stop Development", text: "No more buildings go up here, and the zone's room for people shrinks to what is built. What's there stays. This can't be undone.", yes: "Stop", danger: true, onYes: () => stopZone(z.id) })
+          : null,
         deleteAsk !== z.id
           ? h(Opt, { disabled: !state.ready || state.draw.phase !== "idle", onClick: () => ((deleteAsk = z.id), emit()) }, "Delete Zone…")
           : h(
               "div",
               { className: "flex flex-col gap-2 rounded border p-2" },
               Small("Deletes " + z.name + ": its buildings, the people it added and the people who moved in go away, and the game's old buildings come back. Money spent is not refunded. Save afterwards to keep it."),
-              h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: () => deleteZone(z.id) }, "Delete"), h(Opt, { onClick: () => ((deleteAsk = null), emit()) }, "Cancel"))
+              h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { danger: true, onClick: () => deleteZone(z.id) }, "Delete"), h(Opt, { onClick: () => ((deleteAsk = null), emit()) }, "Cancel"))
             ),
       )
     );
@@ -6526,16 +6936,25 @@
         "div",
         { className: "flex flex-col gap-3 p-3 [&>*]:shrink-0", style: { minHeight: "min-content" } },
         h(DrawControls, null),
+        // a tool in use has the panel to itself
+        state.draw.phase !== "idle" ? null : h(React.Fragment, null,
         Divider(),
-        Section("Last Day"),
-        Stats([["Residents", "+" + fmt(today.r)], ["Jobs", "+" + fmt(today.j)], ["Moved in", fmt(today.moved)], rentDay > 0 ? ["Rent", money(rentDay)] : null]),
-        status ? Small(status) : null,
-        Section("So Far"),
-        Stats([["Residents", "+" + fmt(todR)], ["Jobs", "+" + fmt(todJ)], ["Moved in", fmt(L.moved || 0)], rentAll > 0 ? ["Rent", money(rentAll)] : null]),
-        rentAll > 0 || rentDay > 0 ? Small("Rent is paid once a day and listed under Revenue in the Financial Terminal. TOD costs are listed there under Other.") : null,
-        Divider(),
+        h(
+              "div",
+              { className: "flex flex-col gap-2" },
+              Section(s.organic ? "All Your Zones and Stations" : "All Your Zones"),
+              Totals([
+                ["Residents", "+" + fmt(today.r), "+" + fmt(todR)],
+                ["Jobs", "+" + fmt(today.j), "+" + fmt(todJ)],
+                L.moved > 0 ? ["Of these, moved from elsewhere in the city", fmt(today.moved), fmt(L.moved), true] : null,
+                rentAll > 0 || rentDay > 0 ? ["Rent from funded zones", money(rentDay), money(rentAll)] : null,
+              ]),
+              rentAll > 0 || rentDay > 0 ? Small("Rent is also under Revenue in the Financial Terminal, and TOD costs are under Other.") : null,
+              status ? Small(status) : null,
+              Divider()
+            ),
         Section("TOD Zones" + (zones.length ? " (" + zones.length + ")" : "")),
-        zones.length ? h(Expander, { id: "zones", title: "zones" }, zones.map((z) => h(ZoneRow, { key: z.id, zone: z, now: t }))) : null,
+        zones.length ? h(Expander, { id: "zones", title: "zones" }, zones.map((z) => h(ZoneRow, { key: z.id, zone: z, now: t }))) : Small("No zones yet. Press Draw Zone and outline an area near one of your stations."),
         Divider(),
         Section("City Growth"),
         tr ? Stats([["Near stations", grow(tr.nearPeople, tr.near)], ["No transit", grow(tr.farPeople, tr.far)], ["People near a station", Math.round(tr.share * 100) + "%"]]) : null,
@@ -6559,7 +6978,7 @@
             const r = runCycle("manual");
             if (r && r.note) notify("Nothing built: " + r.note + ".");
           } }, "Run Development Cycle Now"),
-          Small("Skip 14 Days and Finish Now on each zone only change that zone, not the game clock."),
+          Small("The two Test buttons on each zone only change that zone, not the game clock."),
           Section("Game Pace"),
           h(Choice, { value: s.gamePace || 1, options: GAME_PACES, onChange: (v) => setSetting("gamePace", v) }),
           Small((pace === 1 ? "Realistic speed" : "Everything runs " + pace + "× faster") + ": funded zones take ~" + (demoDays({}) + conDays({})) + " days, rezoning permits " + permitDays({}) + " days."),
@@ -6580,10 +6999,11 @@
                 "div",
                 { className: "flex flex-col gap-2 rounded border p-2" },
                 Small("Removes every person TOD added, moves relocated people back, and clears all zones, streets and new buildings in this game. Money spent is not refunded. Save afterwards to keep it."),
-                h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: true, onClick: wipeTod }, "Wipe Everything"), h(Opt, { onClick: () => ((wipeAsk = false), emit()) }, "Cancel"))
+                h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { danger: true, onClick: wipeTod }, "Wipe Everything"), h(Opt, { onClick: () => ((wipeAsk = false), emit()) }, "Cancel"))
               )
         ),
         // @dev-end
+        )
       )
     );
   }
@@ -6798,7 +7218,7 @@
   }));
 
   // internals for the automated tests (only when the test harness asks for them)
-  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves, pickAt, deleteProtected, lineAt, crownZone, densityAllowed, hubOf, zoneShare, costPerPerson, autoStreetsOn, renameZone, buildingColors, roadColorNow, applyColors, buildingAt, setBuildingEdit, startPickBuilding, selectedBuilding, lotEdit, lotRing, editKey, buildingsData, scaleRing, remapEdits, lotH, moveBuilding, lotGone, lotCenter, editableLots, rentLog, rentSince, rentForRange, lastDay, zoneRentDay, rentRate, joinOutlines, pointInPolygon, waterOver, isWater, lotInWater, checkWater, mergeSkip, outlinesOf, zonesData, operatingStations };
+  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves, pickAt, deleteProtected, lineAt, crownZone, densityAllowed, hubOf, zoneShare, costPerPerson, autoStreetsOn, renameZone, buildingColors, roadColorNow, applyColors, buildingAt, setBuildingEdit, startPickBuilding, selectedBuilding, lotEdit, lotRing, editKey, buildingsData, scaleRing, remapEdits, lotH, moveBuilding, lotGone, lotCenter, editableLots, rentLog, rentSince, rentForRange, lastDay, zoneRentDay, rentRate, joinOutlines, pointInPolygon, waterOver, isWater, lotInWater, checkWater, mergeSkip, outlinesOf, zonesData, operatingStations, fillZone, zoneFootprints, indexRoads, openLists, fillZones, reflowZone, stampEdits, pinnedLots };
   // @dev-start
   Object.assign(window.__TOD, { completeZone, wipeTod });
   // @dev-end
