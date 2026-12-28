@@ -6,8 +6,8 @@
  *    - Rezone (US style): a small fee; after permits, private developers build at a pace set by
  *      ridership, city growth and how many lines meet there. No direct income: you earn from the
  *      extra riders.
- *    - Fund it (Hong Kong style): pay demolition and construction up front, built in about two
- *      months, and the rent pays you back. A rezoned zone can be funded later to speed it up.
+ *    - Fund it (Hong Kong style): pay demolition and construction up front, finished in 6 days
+ *      (10 for a District), and the rent pays you back. A rezoned zone can be funded later to speed it up.
  *    Densities from Low-Rise to District, distance tiers (400 / 800 / 1,200 m), height limits,
  *    airport height limits (the standard surfaces around each runway, shown on the map), and
  *    nearby zones can merge into a District.
@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.6";
+  const MOD_VERSION = "1.0.7";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag
@@ -71,11 +71,15 @@
     US_PERMIT_DAYS: 5, // rezoning -> first developer breaks ground
     DISTRICT_PLAN_DAYS: 8, // the same wait for a District's master plan
     US_WEEKLY_RATE: 0.035, // share of the unbuilt capacity developers build per week (market factor 1)
-    HK_DEMOLITION_DAYS: 7,
-    HK_CONSTRUCTION_DAYS: 35,
+    // a funded zone is finished in 6 days, a District in 10
+    HK_DEMOLITION_DAYS: 1,
+    HK_CONSTRUCTION_DAYS: 5,
+    DISTRICT_DEMOLITION_DAYS: 2,
+    DISTRICT_CONSTRUCTION_DAYS: 8,
     // share of a zone's empty space that leases each week at an ordinary station (~20% a month);
     // busy hubs lease up to twice as fast, quiet single-line stops less than half as fast
     LEASE_WEEKLY: 0.05,
+    LEASE_FUNDED: 10, // funded zones lease this many times faster, to match how fast they are built
     RELOCATE_MAX_SHARE: 0.2, // no demand point loses more than this share of its people or jobs to TOD
     NEAR_GROWTH_DEFAULT: 7, // people near stations are this many times likelier to get new growth
     NEAR_CAP_DEFAULT: 3, // ...but areas near stations grow at most this many times the city rate
@@ -90,6 +94,9 @@
     // Rent in a funded zone (rezoned ones earn only the extra riders' fares), per person a year in an
     // average part of the city with one line. See rentRate for what moves it up or down.
     RENT_PER_PERSON_YEAR: 24000,
+    // Each game day pays a month of rent: at a day of rent, a funded zone took years to earn its cost back,
+    // and a full year would dwarf the fares, which are one day of trips.
+    RENT_DAYS_PER_YEAR: 12,
     RENT_AREA_MIN: 0.75, // the quietest areas
     RENT_AREA_MAX: 3, // the heart of downtown
     RENT_PER_LINE: 0.1, // each line after the first, up to four lines
@@ -129,8 +136,8 @@
   ];
   const gamePace = () => clamp(Number(state.settings.gamePace) || 1, 0.25, 8);
   const paceDays = (days, pace) => Math.max(1, Math.round(days / (pace || gamePace())));
-  const demoDays = (z, pace) => paceDays(isDistrict(z) ? 14 : TUNING.HK_DEMOLITION_DAYS, pace);
-  const conDays = (z, pace) => paceDays(isDistrict(z) ? 105 : TUNING.HK_CONSTRUCTION_DAYS, pace);
+  const demoDays = (z, pace) => paceDays(isDistrict(z) ? TUNING.DISTRICT_DEMOLITION_DAYS : TUNING.HK_DEMOLITION_DAYS, pace);
+  const conDays = (z, pace) => paceDays(isDistrict(z) ? TUNING.DISTRICT_CONSTRUCTION_DAYS : TUNING.HK_CONSTRUCTION_DAYS, pace);
   const permitDays = (z, pace) => paceDays(isDistrict(z) ? TUNING.DISTRICT_PLAN_DAYS : TUNING.US_PERMIT_DAYS, pace);
   // Which densities each model can pick. Towers go anywhere; Districts need a major hub.
   function densityAllowed(density, model, lines, heightCap) {
@@ -544,12 +551,13 @@
   const MAX_LEDGERS = 10; // playthroughs kept (each can be a few MB); the oldest is dropped
   const PANEL_ID = "tod-panel";
   const DAY = 86400;
-  const SRC = { sites: "tod-sites", zones: "tod-zones", buildings: "tod-buildings", draw: "tod-draw", streets: "tod-streets" };
+  const SRC = { sites: "tod-sites", zones: "tod-zones", buildings: "tod-buildings", draw: "tod-draw", streets: "tod-streets", closed: "tod-closed" };
   const LYR = {
     sites: "tod-sites-circles",
     zoneClear: "tod-zone-cleared",
     buildings: "tod-buildings-3d",
     streets: "tod-streets-line",
+    closed: "tod-closed-streets",
     zoneLine: "tod-zone-outline",
     protectFill: "tod-protected-fill",
     drawFill: "tod-draw-fill",
@@ -863,7 +871,9 @@
     const remaining = Math.max(0, z.capacity - zoneBuiltNow(z, t));
     return remaining * costPerPerson(z.density, z.lines || 1) + (z.built > 0 ? 0 : z.areaM2 * TUNING.HK_DEMOLITION_PER_M2 * (isDistrict(z) ? 2 : 1));
   }
-  const zoneRentDay = (z) => zoneIncomeYear(z) / 365;
+  const rentText = (rate) => "$" + (Math.round(rate.day / 10) * 10).toLocaleString("en-US");
+  // what a funded zone pays each game day with the people it has now
+  const zoneRentDay = (z) => (z.model === "build" ? ((z.occR || 0) + (z.occJ || 0)) * rentRate(z).day : 0);
   // Rents follow the area: how many jobs and people are close by, against a typical resident's
   // neighbourhood in the same city, plus a bit more for each line that stops there.
   const RENT_REACH_M = 1500;
@@ -910,12 +920,9 @@
       if (pts.length) c.rates.set(key, area);
     }
     const year = TUNING.RENT_PER_PERSON_YEAR * area * (1 + TUNING.RENT_PER_LINE * (lines - 1)) * (isDistrict(z) ? 1.5 : 1);
-    return { area, year, day: year / 365 };
+    return { area, year, day: year / TUNING.RENT_DAYS_PER_YEAR };
   }
   const rentArea = (a) => (a >= 2.2 ? "prime" : a >= 1.4 ? "strong" : a >= 0.9 ? "average" : "quiet") + " area";
-  function zoneIncomeYear(z) {
-    return z.model === "build" ? ((z.occR || 0) + (z.occJ || 0)) * rentRate(z).year : 0;
-  }
 
   // Street centre lines inside a zone, read from the map's rendered road layers (zone must be on screen).
   // The game draws roads itself (not as map layers), so read its roads file once per city:
@@ -1023,7 +1030,53 @@
     const out = new Set();
     for (let x = Math.floor((minX - px) / ROAD_CELL); x <= Math.floor((maxX + px) / ROAD_CELL); x++)
       for (let y = Math.floor((minY - py) / ROAD_CELL); y <= Math.floor((maxY + py) / ROAD_CELL); y++) for (const sg of roads.index.get(x + ":" + y) || []) out.add(sg);
+    const shut = closedKeys();
+    return shut.size ? [...out].filter((sg) => !shut.has(roadKey(sg[0], sg[1]))) : [...out];
+  }
+  // City streets the player closed: L.closedRoads [{pts, w, t}], one block each, exactly as in the roads
+  // file. The game can't remove them, so they are painted over (see closedData) and built on.
+  const roadKey = (a, b) => { const x = a[0] + "," + a[1], y = b[0] + "," + b[1]; return x < y ? x + "|" + y : y + "|" + x; };
+  let shutSet = new Set(), shutVer = -1;
+  function closedKeys() {
+    if (shutVer !== cityVer) {
+      shutSet = new Set();
+      for (const c of cityList("closedRoads")) for (let i = 1; i < c.pts.length; i++) shutSet.add(roadKey(c.pts[i - 1], c.pts[i]));
+      shutVer = cityVer;
+    }
+    return shutSet;
+  }
+  const sameSpot = (p, q) => p[0] === q[0] && p[1] === q[1];
+  const roadsAt = (q) => { // the city's road pieces that end at this point
+    const out = new Set(), e = 1e-7;
+    for (const x of [q[0] - e, q[0] + e]) for (const y of [q[1] - e, q[1] + e]) for (const sg of (roads.index && roads.index.get(roadCell(x, y))) || []) if (sameSpot(sg[0], q) || sameSpot(sg[1], q)) out.add(sg);
     return [...out];
+  };
+  // The block of city street at loc, from junction to junction: {pts, w: half its width in m}, or null.
+  function cityBlockAt(loc, tol) {
+    if (!roads.index) return null;
+    const kx = 111320 * Math.cos(loc[1] * RAD), cx = Math.floor(loc[0] / ROAD_CELL), cy = Math.floor(loc[1] / ROAD_CELL);
+    let best = null, bd = tol;
+    for (let x = cx - 1; x <= cx + 1; x++)
+      for (let y = cy - 1; y <= cy + 1; y++)
+        for (const sg of roads.index.get(x + ":" + y) || []) {
+          const d = segDistance(loc, sg[0], sg[1], kx, 111320).d;
+          if (d < bd) (bd = d), (best = sg);
+        }
+    if (!best) return null;
+    const used = new Set([best]), pts = [best[0], best[1]];
+    const walk = (add, end) => {
+      for (let n = 0; n < 500; n++) {
+        const q = end(), next = roadsAt(q);
+        if (next.length !== 2) return; // a junction or a dead end
+        const sg = next.find((x) => !used.has(x));
+        if (!sg) return; // a loop
+        used.add(sg);
+        add(sameSpot(sg[0], q) ? sg[1] : sg[0]);
+      }
+    };
+    walk((q) => pts.push(q), () => pts[pts.length - 1]);
+    walk((q) => pts.unshift(q), () => pts[0]);
+    return { pts, w: Math.max(...[...used].map((sg) => sg[2])) };
   }
   // Zones laid out before the roads could be read get laid out again, once.
   function fillOldZoneGaps() {
@@ -1246,6 +1299,11 @@
     const gameSegs = roadSegmentsFor(poly);
     z.layout = roads.index ? LAYOUT_VERSION : 1;
     z.streets = planStreets(z, poly, gameSegs, kx, ky);
+    const removed = cityList("closedRoads").filter((c) => c.gen && lineTouches(c.pts, poly)).map((c) => c.pts);
+    if (removed.length) {
+      const grid = new Set(gridOf(z)), on = nearLines(segsOf(removed), 15);
+      z.streets = z.streets.filter((l) => !grid.has(l) || !on([(l[0][0] + l[l.length - 1][0]) / 2, (l[0][1] + l[l.length - 1][1]) / 2]) || !on(l[0]) || !on(l[l.length - 1]));
+    }
     const newSegs = [];
     for (const l of z.streets) for (let i = 1; i < l.length; i++) newSegs.push([l[i - 1], l[i], 6]);
     const segs = gameSegs || newSegs.length ? (gameSegs || []).concat(newSegs) : null;
@@ -1309,6 +1367,7 @@
   const WIDEN = { tower: [84, 70], mid: [90, 48], low: [36, 32] };
   const FILL_TOP_M = 100; // buildings inside a block stay below the towers on the street
   // keep, opt: work on these lots instead of making new ones (see fillZone); opt.pins: lots to keep in a new layout
+  const FACE_ROW_M = { low: 24, mid: 32, high: 38, district: 40 }; // buildings this close to the middle of a new street are its first row
   function placeLots(z, poly, segs, kx, ky, rnd, spts, dens, type, keep, opt) {
     const near = keep && opt.near;
     const c0 = centroid(poly);
@@ -1460,11 +1519,22 @@
         }
         return best;
       };
-      const seen = new Set(), clear = (fp) => {
+      // The first row along a new street makes way for buildings that face it, unless it already does. One
+      // that lines up with another street it stands on stays, if the new street doesn't run through it.
+      const lined = (o, s) => { const l = Math.hypot(s.B[0] - s.A[0], s.B[1] - s.A[1]) || 1, c = Math.abs(((s.B[0] - s.A[0]) * o.ux + (s.B[1] - s.A[1]) * o.uy) / l); return c > 0.995 || c < 0.1; };
+      const isNew = (s) => { const m = [(s.A[0] + s.B[0]) / 2, (s.A[1] + s.B[1]) / 2]; return cut.some((c) => segDist(m, c) < 1); };
+      const askew = (o) => {
+        const by = cut.filter((s) => segHitsLot(o, s, FACE_ROW_M[z.density] || 30));
+        if (!by.length || by.some((s) => lined(o, s))) return false;
+        return hit(o) || ![...nearSegs([o.cx, o.cy], o.hu + o.hv + 20)].some((i) => !S[i].transit && !isNew(S[i]) && segHitsLot(o, S[i], S[i].cl + 6) && lined(o, S[i]));
+      };
+      for (const s of S) if (!s.transit && isNew(s)) s.fresh = true;
+      const clear = (fp, own) => {
         const e = lotEdit(z, fp);
         if (lotTouchesProtected(z, fp.ring) && !(e && e.mv && !lotTouchesProtected(z, lotRing(z, fp)))) return e && !e.gone && lost.push(fp), null;
         if (!cut.length || (e && e.gone)) return fp;
         const o = asLot(lotRing(z, fp)); // where it stands now, if the player moved or widened it
+        if (own && !e && !fp.lm && askew(o)) return null;
         if (!hit(o)) return fp;
         const n = trim(o);
         if (!n) return e && !e.gone && lost.push(fp), null;
@@ -1482,8 +1552,8 @@
         }
         return nf;
       };
-      mine = keep.map(clear);
-      if (z.legacy) oldLegacy = z.legacy.map(clear).filter(Boolean);
+      mine = keep.map((fp) => clear(fp, true));
+      if (z.legacy) oldLegacy = z.legacy.map((fp) => clear(fp)).filter(Boolean);
     }
     for (const t of mine ? mine : (opt && opt.pins) || []) {
       if (!t) continue;
@@ -1534,9 +1604,21 @@
         }
     }
     // walk both sides of every street: big roads first, they get first pick of the corners
-    const order = S.map((s, i) => i).filter((i) => !S[i].transit).sort((i, j) => S[j].cl - S[i].cl || rnd() - 0.5);
-    for (const i of keep && !near ? [] : order) {
-      const s = S[i];
+    const order = S.map((s, i) => i).filter((i) => !S[i].transit).sort((i, j) => (S[j].fresh || 0) - (S[i].fresh || 0) || S[j].cl - S[i].cl || rnd() - 0.5);
+    // A curve drawn as short pieces: its buildings line up with straight runs along it, long enough for one.
+    const runs = [];
+    for (let i = 0; near && i < S.length; i++) {
+      if (!S[i].fresh || Math.hypot(S[i].B[0] - S[i].A[0], S[i].B[1] - S[i].A[1]) >= P.f[0] * 1.2) continue;
+      let j = i;
+      const far = () => Math.hypot(S[j].B[0] - S[i].A[0], S[j].B[1] - S[i].A[1]);
+      while (far() < P.f[0] * 1.6 && S[j + 1] && S[j + 1].fresh && S[j + 1].A[0] === S[j].B[0] && S[j + 1].A[1] === S[j].B[1]) j++;
+      if (j === i) continue;
+      const run = { A: S[i].A, B: S[j].B, cl: S[i].cl, fresh: true };
+      for (let k = i; k < j; k++) run.cl = Math.max(run.cl, S[i].cl + segDist(S[k].B, run));
+      runs.push(run);
+      i = j;
+    }
+    for (const s of runs.concat(keep && !near ? [] : order.map((i) => S[i]))) {
       const dx = s.B[0] - s.A[0], dy = s.B[1] - s.A[1], len = Math.hypot(dx, dy);
       if (len < P.f[0] * 0.8) continue;
       const ux = dx / len, uy = dy / len;
@@ -3610,10 +3692,11 @@
   function applyColors(force) {
     const map = getMap();
     if (!map) return;
-    const key = buildingColors().join() + "|" + roadColorNow();
+    const key = buildingColors().join() + "|" + roadColorNow() + "|" + landColor();
     if (!force && key === colorKey) return;
     colorKey = key;
     safe(() => map.getLayer(LYR.buildings) && map.setPaintProperty(LYR.buildings, "fill-extrusion-color", buildingColorExpr()), null);
+    safe(() => map.getLayer(LYR.closed) && map.setPaintProperty(LYR.closed, "line-color", landColor()), null);
     safe(() => map.getLayer(LYR.streets) && map.setPaintProperty(LYR.streets, "line-color", roadColorNow()), null);
   }
   // Streets you draw and protected areas belong to the city (L.userStreets, L.protected: {pts, t}),
@@ -3743,6 +3826,7 @@
       const placed = placeTowers(z, pinnedLots(z));
       if (zoneProtected(z).length) z.streets = clipLines(z, z.streets);
       z.towers = redevelopOrder(z, placed.filter((t) => !lotTouchesProtected(z, t.ring)));
+      if (z.rise > 1) for (const x of risingLots(z, z.rise - 1, z.stationPts)) x.fp.height = x.h1; // a new layout keeps what earlier rounds added
       remapEdits(z);
       stampEdits(z);
       covered.delete(z.id);
@@ -3784,7 +3868,7 @@
   }
   function newLotFrac(z, t) {
     // share of the zone's own lots that are under way: 0..1
-    if (!z.capacity) return 1;
+    if (!z.capacity || z.wave) return 1; // in a new round every lot was already built (see lotStages)
     const from = z.legacy && z.legacy.length ? z.legacyFrom || 0 : 0;
     if (z.capacity <= from) return 1;
     return clamp((zoneBuiltNow(z, t) - from) / (z.capacity - from), 0, 1);
@@ -3792,6 +3876,23 @@
   function lotStage(p, i, n) {
     return clamp((p - (i / Math.max(1, n)) * 0.85) / 0.15, 0, 1);
   }
+  // How far each lot is, as stage(fp, i): 0 not started, 1 finished. In a new round (z.wave) every lot has
+  // a building already; the chosen ones (fp.wi: their order) keep the old one (h0) until their turn, then
+  // go up again at their new height (h1).
+  function lotStages(z, t) {
+    const towers = zoneFootprints(z), n = towers.length;
+    if (!z.wave) {
+      const p = newLotFrac(z, t);
+      return (fp, i) => lotStage(p, i, n);
+    }
+    const p = waveFrac(z, t);
+    const stage = (fp) => (fp.wi == null ? 1 : lotStage(p, fp.wi, z.wave.n));
+    for (const fp of towers) if (fp.wi != null) fp.height = stage(fp) > 0 ? fp.h1 : fp.h0;
+    return (fp) => stage(fp) || 1; // not its turn yet: the old building stands
+  }
+  const waveFrac = (z, t) => (z.capacity <= z.wave.from ? 1 : clamp((zoneBuiltNow(z, t) - z.wave.from) / (z.capacity - z.wave.from), 0, 1));
+  const waveWaiting = (z, fp, t) => !!z.wave && fp.wi != null && lotStage(waveFrac(z, t), fp.wi, z.wave.n) <= 0;
+  const leaveWave = (fp) => { delete fp.wi; delete fp.h0; delete fp.h1; };
   const legacyHitCache = new WeakMap(); // keyed by the zone's lot list, so a new layout recomputes it (never saved)
   function standingLegacy(z, t) {
     if (!z.legacy || !z.legacy.length) return [];
@@ -3810,8 +3911,8 @@
       out.push({ ring: lotRing(z, fp), height: lotH(z, fp), lm: fp.lm, ov: o.form || seed || o.w ? Object.assign({}, o.form ? { form: o.form } : null, seed ? { seed } : null, o.w ? { w: o.w } : null) : null });
     };
     standingLegacy(z, t).forEach(add);
-    const towers = zoneFootprints(z), p = newLotFrac(z, t);
-    towers.forEach((fp, i) => { if (lotStage(p, i, towers.length) >= 1) add(fp); });
+    const stage = lotStages(z, t);
+    zoneFootprints(z).forEach((fp, i) => { if (z.wave || stage(fp, i) >= 1) add(fp); });
     return out;
   }
 
@@ -4190,6 +4291,7 @@
         again = true;
       }
     }
+    for (const z of Object.values(L.zones)) while (z.prewave && z.prewave.t > t + 1) undoRound(z); // same for new rounds
     for (const id of Object.keys(L.zones)) if (L.zones[id].createdT > t + 1) delete L.zones[id];
     for (const z of Object.values(L.zones))
       if (z.extraPoints && z.extraPoints.some((x) => x.t > t + 1)) {
@@ -4219,7 +4321,10 @@
     if (L.lastCycleT > t) L.lastCycleT = L.batches.length ? L.batches[L.batches.length - 1].t : t;
     recomputeTotals(L);
     migrateCityLists(L);
-    L.userStreets = L.userStreets.filter((x) => !(x.t > t + 1));
+    const later = (x) => x.t > t + 1;
+    state.rewound = { streets: L.userStreets.filter(later).map((x) => x.pts), roads: (L.closedRoads || []).filter(later) };
+    L.userStreets = L.userStreets.filter((x) => !later(x));
+    if (L.closedRoads) L.closedRoads = L.closedRoads.filter((x) => !later(x));
     L.protected = L.protected.filter((x) => !(x.t > t + 1));
     state.ledger = L;
 
@@ -4250,6 +4355,7 @@
     }
     state.ready = true;
     Promise.all([loadRoads(), loadRunways()]).then(([ok, rw]) => {
+      if (ok) safe(rewindStreets);
       if (ok || rw) relayoutZones();
       if (rw) refreshMap(true);
       fillOldZoneGaps();
@@ -4611,7 +4717,7 @@
         if (z.capacity - z.built < 50) z.built = z.capacity;
       }
       // income from people already living/working there
-      const income = zoneIncomeYear(z) * (dtDays / 365);
+      const income = zoneRentDay(z) * dtDays;
       if (income > 0 && !opts.zoneId) {
         out.income += income;
         z.earned = (z.earned || 0) + income;
@@ -4621,7 +4727,7 @@
       const weak = (z.lines || 1) <= 1 && z.density === "high" ? 0.6 : 1; // towers far from a hub fill slower
       // how fast space leases depends on the station: riders and how many lines meet there
       z.leaseF = clamp(ridershipFactor(rider) * hubOf(z.lines).pace * weak, 0.4, 2);
-      const fill = vacant > 0 ? vacant * (opts.unlimited ? 1 : Math.min(1, TUNING.LEASE_WEEKLY * z.leaseF * gamePace() * (dtDays / 7))) + (z.carry || 0) : 0;
+      const fill = vacant > 0 ? vacant * (opts.unlimited ? 1 : Math.min(1, TUNING.LEASE_WEEKLY * (z.model === "build" ? TUNING.LEASE_FUNDED : 1) * z.leaseF * gamePace() * (dtDays / 7))) + (z.carry || 0) : 0;
       let n = Math.floor(Math.min(fill, Math.max(0, vacant)) / TUNING.POP_CHUNK);
       z.carry = Math.max(0, fill - n * TUNING.POP_CHUNK);
       n = Math.min(n, Math.max(0, TUNING.MAX_POPS_PER_CYCLE - out.pops.length));
@@ -4868,6 +4974,7 @@
       emit();
       refreshMap(true);
     }
+    safe(tellRounds);
   }
 
   // ---------------------------------------------------------------- creating zones
@@ -5027,7 +5134,8 @@
     return runCycle("skip " + days + " days", { zoneId: zid, days });
   }
 
-  // Accelerate (paid): move one zone two weeks ahead, or through the permit days it has left.
+  // Accelerate (paid): move a rezoned zone two weeks ahead, or any zone through the stage it is in
+  // (permits, demolition, construction).
   //   Funded: overtime crews (30% premium on the work pulled forward; half the demolition cost if still demolishing).
   //   Rezoned: expedited permits (75% of the rezoning fee, for the share of the wait still left) or developer incentives (15% of what's pulled forward).
   const ACCEL_DAYS = 14;
@@ -5038,15 +5146,17 @@
     let cost, label, days = ACCEL_DAYS;
     if (z.model === "build") {
       if (stage === "demolition") {
-        cost = z.areaM2 * TUNING.HK_DEMOLITION_PER_M2 * dk * 0.5;
+        days = demoDays(z) - (t - z.buildStartT) / DAY;
+        cost = z.areaM2 * TUNING.HK_DEMOLITION_PER_M2 * dk * 0.5 * Math.min(1, days / demoDays(z));
         label = "Overtime Demolition";
       } else {
-        cost = Math.max(0, hkBuilt(z, t + ACCEL_DAYS * DAY) - hkBuilt(z, t)) * costPerPerson(z.density, z.lines || 1) * 0.3;
+        days = demoDays(z) + conDays(z) - (t - z.buildStartT) / DAY;
+        cost = Math.max(0, z.capacity - hkBuilt(z, t)) * costPerPerson(z.density, z.lines || 1) * 0.3;
         label = "Overtime Crews";
       }
     } else if (stage === "permits") {
       days = permitDays(z) - (t - (z.planT || z.createdT)) / DAY;
-      cost = z.areaM2 * TUNING.REZONE_FEE_PER_M2 * dk * 0.75 * Math.min(1, days / permitDays(z));
+      cost = z.areaM2 * TUNING.REZONE_FEE_PER_M2 * dk * 0.75 * (z.wave ? 0.5 : 1) * Math.min(1, days / permitDays(z)); // a new round costs half the fee
       label = isDistrict(z) ? "Expedite Master Plan" : "Expedite Permits";
     } else {
       const pulled = (z.capacity - (z.built || 0)) * Math.min(0.5, TUNING.US_WEEKLY_RATE * (ACCEL_DAYS / 7) * hubOf(z.lines).pace);
@@ -5068,7 +5178,7 @@
     }
     safe(() => api.actions.subtractMoney(info.cost));
     z.spent = (z.spent || 0) + info.cost;
-    const r = advanceZone(zid, info.days + (info.permits ? 1e-6 : 0)); // just past the last permit day
+    const r = advanceZone(zid, info.days + 1e-6); // just past the last day of the stage
     notify(z.name + ": " + (info.permits ? (isDistrict(z) ? "master plan" : "permits") + " cleared " + info.shown + " early, building can start" : info.label.toLowerCase() + " moved it " + info.shown + " ahead") + " for " + money(info.cost) + ".", "success");
     return r;
   }
@@ -5127,7 +5237,7 @@
   function mergeInfo(z) {
     const group = mergeGroup(z);
     if (group.length < 2) return null;
-    const key = group.map((g) => g.id + ":" + g.capacity + ":" + g.model).sort().join("|") + "@" + state.settings.cityGrowth + "@" + cityVer;
+    const key = group.map((g) => g.id + ":" + g.capacity + ":" + g.model).sort().join("|") + "@" + state.settings.cityGrowth + "@" + cityVer + "@" + stationSig();
     if (mergeCache.has(key)) return mergeCache.get(key);
     const t = nowT();
     const parts = group.flatMap(outlinesOf), polygon = joinOutlines(parts);
@@ -5238,6 +5348,10 @@
       spent: spent + info.cost,
       earned,
       towers: null,
+      wave: undefined,
+      prewave: undefined,
+      rise: undefined,
+      seen: undefined,
       premerge: { t, snapshot, members: members.map((g) => g.id) },
     });
     z.protectFrac = info.protectFrac;
@@ -5254,12 +5368,158 @@
     return { ok: true, zone: z };
   }
 
+  // ---- new rounds: a finished zone develops again once it has gained stops or lines
+  let sigAt = 0, sigWas = "";
+  function stationSig() {
+    const now = Date.now();
+    if (now - sigAt > 1000 || !sigWas) (sigAt = now), (sigWas = String(hashStr(zoneStationsAll().map((x) => x.id + ":" + (x.routeIds || []).join(",")).sort().join("|"))));
+    return sigWas;
+  }
+  const ROUND_PER_STOP = 0.1, ROUND_PER_LINE = 0.15; // the least a new stop or line adds
+  const ROUND_MAX = 2, RISE_MAX = 3; // one round at most doubles a zone, all of them together triple it
+  const roundCache = new Map();
+  // the last few people of a rezoned zone take very long, so nearly full counts as finished
+  const zoneDone = (z, t) => zoneBuiltNow(z, t) >= z.capacity * (z.model === "build" ? 1 : 0.97);
+  // What new transit offers a zone, or null. Compared with the most stops and lines it ever counted, so
+  // removing a stop and building it again adds nothing.
+  function roundInfo(z) {
+    const key = [stationSig(), z.capacity, z.lines, z.model, (z.stationIds || []).length, z.areaM2, state.settings.cityGrowth].join("@");
+    const hit = roundCache.get(z.id);
+    if (hit && hit.key === key) return hit.info;
+    let info = null;
+    const an = analyzeArea(z.polygon, { joined: !!z.parts, water: z.waterSure ? z.water || [] : null });
+    const seen = z.seen || { stops: (z.stationIds || [z.stationId]).length, lines: z.lines || 1 };
+    const stops = Math.max(0, an.stationIds.length - seen.stops), lines = Math.max(0, an.lines - seen.lines);
+    if (stops || lines) {
+      const was = zoneShare(z.density, z.effArea || z.areaM2, z.lines || 1), now = zoneShare(z.density, an.effArea, an.lines);
+      const grow = Math.min(Math.max(now / was, 1 + ROUND_PER_STOP * stops + ROUND_PER_LINE * lines), ROUND_MAX, RISE_MAX / (z.rise || 1));
+      const capacity = round100(z.capacity * grow);
+      if (capacity > z.capacity) {
+        const cost = z.model === "build" ? (capacity - z.capacity) * costPerPerson(z.density, an.lines) : z.areaM2 * TUNING.REZONE_FEE_PER_M2 * (isDistrict(z) ? 2 : 1) * 0.5;
+        info = { an, seen, stops, lines, grow, capacity, cost, what: [stops ? stops + " new stop" + (stops === 1 ? "" : "s") : "", lines ? lines + " new line" + (lines === 1 ? "" : "s") : ""].filter(Boolean).join(" and ") };
+      }
+    }
+    roundCache.set(z.id, { key, info });
+    return info;
+  }
+  // The buildings to replace with taller ones, nearest to pts first, until the zone has `grow` more floor
+  // space. Edited buildings and the signature tower stay. [{ fp, h1 }]
+  function risingLots(z, grow, pts) {
+    const type = ZONE_TYPES[z.type] || ZONE_TYPES.mixed, lots = [];
+    let total = 0;
+    for (const fp of z.towers) {
+      const a = distM(fp.ring[0], fp.ring[1]), b = distM(fp.ring[1], fp.ring[2]), w = Math.min(a, b), H = fp.height;
+      total += a * b * H;
+      if (fp.lm || lotEdit(z, fp)) continue;
+      const c = lotCenter(fp.ring), dmin = stationDist(z, c), tr = tierOf(dmin), tier = tr < 0 ? 2 : tr;
+      const u = (Math.imul(hashRing(fp.ring), 2654435761) >>> 0) / 4294967296;
+      const air = Math.min(...fp.ring.map((q) => zoneAirAt(z, q)));
+      const band = (z.model === "rezone" && TIERS[tier].rezoneCap) || z.density;
+      let h1;
+      if (z.density === "low" || band === "low") h1 = Math.min(16, Math.max(H * 1.4, 10 + u * 6));
+      else if (z.density === "mid" || band === "mid" || w < TOWER_MIN_WIDTH_M) h1 = Math.min(44, Math.max(H * 1.4, 20 + u * 24));
+      else h1 = Math.max(H * 1.3, towerHeight(z, dmin, u, type.heightMul, air));
+      h1 = Math.floor(Math.min(h1, air, z.maxHeight || Infinity, z.heightCap || Infinity, w * TOWER_MAX_SLENDER, MAX_BUILDING_M));
+      if (h1 < H * 1.2 || h1 < H + 3) continue;
+      const near = (pts || []).reduce((m, q) => Math.min(m, distM(q, c)), Infinity);
+      lots.push({ fp, h1, add: a * b * (h1 - H), order: (near === Infinity ? dmin : near) * (0.6 + 0.8 * ((u * 7919) % 1)) });
+    }
+    lots.sort((x, y) => x.order - y.order);
+    const out = [];
+    let left = total * grow;
+    for (const x of lots) {
+      if (left <= 0 || out.length >= z.towers.length * 0.5) break;
+      out.push(x);
+      left -= x.add;
+    }
+    return out;
+  }
+  const ROUND_KEYS = ["capacity", "openCap", "protectFrac", "stationIds", "stationPts", "lines", "effArea", "seen", "rise", "wave", "prewave", "buildFrom", "buildStartT", "planT", "spent"];
+  function startRound(zid) {
+    const L = state.ledger, z = L && activeZone(L, zid), t = nowT();
+    if (!z || !zoneDone(z, t)) return { ok: false };
+    const info = roundInfo(z);
+    if (!info) return { ok: false };
+    if (safe(() => api.gameState.getBudget(), Infinity) < info.cost) {
+      notify("Not enough money for a new round at " + z.name + " (" + money(info.cost) + " needed).", "error");
+      return { ok: false };
+    }
+    const before = {}, an = info.an, oldCap = z.capacity, builtWas = zoneBuiltNow(z, t);
+    for (const k of ROUND_KEYS) if (z[k] !== undefined) before[k] = z[k];
+    lotStages(z, t); // the last round's buildings are at their final height
+    zoneFootprints(z).forEach(leaveWave);
+    const had = z.stationPts || [], fresh = an.stationPts.filter((q) => !had.some((o) => distM(o, q) < 1));
+    z.lines = Math.max(z.lines || 1, an.lines);
+    z.effArea = an.effArea;
+    z.stationIds = an.stationIds;
+    z.stationPts = an.stationPts;
+    z.seen = { stops: Math.max(info.seen.stops, an.stationIds.length), lines: Math.max(info.seen.lines, an.lines) };
+    if (z.model === "build") {
+      if (!resizeZone(z, info.capacity, t, "start a new round")) {
+        for (const k of ROUND_KEYS) if (k in before) z[k] = before[k]; else delete z[k];
+        return { ok: false };
+      }
+    } else {
+      safe(() => api.actions.subtractMoney(Math.round(info.cost)));
+      z.spent = (z.spent || 0) + info.cost;
+      z.capacity = info.capacity;
+      z.planT = t;
+    }
+    if (z.openCap) z.openCap = round100(z.openCap * info.grow);
+    const rising = risingLots(z, info.grow - 1, fresh.length ? fresh : an.stationPts), h = {};
+    rising.forEach((x, i) => {
+      h[editKey(x.fp)] = x.fp.height;
+      Object.assign(x.fp, { wi: i, h0: x.fp.height, h1: x.h1 });
+    });
+    z.wave = { from: builtWas, n: rising.length, t };
+    z.rise = (z.rise || 1) * info.grow;
+    z.prewave = { t, was: before, h };
+    weightCache.delete(z.id);
+    z.protectFrac = protectedFrac(z, zoneProtected(z));
+    fillZoneGaps(z); // the new stops' own bubbles
+    roundCache.delete(z.id);
+    saveLedger();
+    emit();
+    refreshMap(true);
+    notify(z.name + ": room for " + fmt(z.capacity) + " people, up from " + fmt(oldCap) + ". " + (z.model === "build" ? "Construction starts now." : "Developers can start in " + permitDays(z) + " days."), "success");
+    return { ok: true, zone: z, rising: rising.length };
+  }
+  // An earlier save was loaded: the zone goes back to how it was before its latest round.
+  function undoRound(z) {
+    const pw = z.prewave;
+    for (const fp of z.towers || []) {
+      const h0 = pw.h[editKey(fp)];
+      if (h0 != null) fp.height = h0;
+      else if (fp.h0 != null) fp.height = fp.h0; // widened or trimmed since
+      leaveWave(fp);
+    }
+    for (const k of ROUND_KEYS) if (k in pw.was) z[k] = pw.was[k]; else delete z[k];
+  }
+  // One message when finished zones can start a new round, once per change.
+  let roundSig = "";
+  function tellRounds() {
+    const L = state.ledger, t = nowT(), names = [];
+    if (roundSig === stationSig() + L.lastCycleT) return;
+    roundSig = stationSig() + L.lastCycleT;
+    for (const z of liveZones(L)) {
+      if (!zoneDone(z, t)) continue;
+      const info = roundInfo(z), key = info && info.an.stationIds.length + "/" + info.an.lines;
+      if (!info || z.told === key) continue;
+      z.told = key;
+      names.push(z.name);
+    }
+    if (!names.length) return;
+    saveLedgerSoon();
+    notify("New transit at " + names.slice(0, 3).join(", ") + (names.length > 3 ? " and " + (names.length - 3) + " more" : "") + ". Start a new round of building from the zone's card.");
+  }
+
   function stopZone(zid) {
     const L = state.ledger;
     const z = L && L.zones[zid];
     if (!z) return;
     // Stop further development; people who already moved in stay.
     const t = nowT();
+    if (z.wave) for (const fp of z.towers || []) if (waveWaiting(z, fp, t)) leaveWave(fp);
     z.capacity = Math.max(100, Math.round(Math.max(z.occR + z.occJ, zoneBuiltNow(z, t))));
     if (z.model === "build") {
       z.buildFrom = z.capacity;
@@ -5309,7 +5569,8 @@
     const z = zid && activeZone(state.ledger, zid);
     if (z) flyTo(z.center);
     const name = phase === "streets" ? "userStreets" : "protected";
-    setDraw({ phase, erase: false, hoverLine: -1, zoneId: z ? z.id : null, lines: cityList(name).map((x) => x.pts.map((q) => q.slice())), verts: [], hover: null, proposal: null, rings: null });
+    if (phase === "streets") loadRoads(); // for closing the city's own
+    setDraw({ phase, erase: false, hoverLine: -1, hoverRoad: null, closed: cityList("closedRoads").slice(), grid: phase === "streets" ? liveZones(state.ledger).flatMap(gridOf) : null, zoneId: z ? z.id : null, lines: cityList(name).map((x) => x.pts.map((q) => q.slice())), verts: [], hover: null, proposal: null, rings: null });
     refreshMap(true);
   }
   const startStreets = (zid) => startCityTool("streets", zid);
@@ -5339,19 +5600,22 @@
   // Streets or protected areas changed: only the ground they touch does. Buildings a new street crosses
   // are trimmed to its edge (or go, if too little is left), and freed land is built on. Everything else,
   // edited buildings included, stays exactly as it is. Returns the edited buildings that had to go.
-  function reflowZone(z, was, freed) {
+  // roadsWere: { shut, opened } are the city streets just closed and reopened, as road pieces.
+  function reflowZone(z, was, freed, roadsWere) {
     if (!z.towers || layoutStale(z)) return (z.towers = null), zoneFootprints(z), [];
     if ((z.layout || 0) < LAYOUT_VERSION) fillZone(z);
     const now = zoneUserStreets(z), id = (l) => JSON.stringify(l);
     const had = new Set(was.map(id)), has = new Set(now.map(id));
     const added = segsOf(now.filter((l) => !had.has(id(l)))), gone = segsOf(was.filter((l) => !has.has(id(l))));
+    if (roadsWere) added.push(...roadsWere.opened), gone.push(...roadsWere.shut);
     const kx = 111320 * Math.cos(z.polygon[0][1] * RAD), onOld = nearLines(segsOf(was), 2);
     // generated streets stay, except where a new one runs along them
     const made = (z.streets || []).filter((l) => !l.every(onOld) || !l.slice(1).every((q, i) => onOld([(q[0] + l[i][0]) / 2, (q[1] + l[i][1]) / 2])));
-    const kept = [];
-    for (const l of made) {
+    const kept = [], off = new Set(((roadsWere && roadsWere.off) || []).map(id));
+    for (const l of made.concat((roadsWere && roadsWere.back) || [])) {
+      if (off.has(id(l))) continue;
       const an = Math.atan2((l[l.length - 1][1] - l[0][1]) * 111320, (l[l.length - 1][0] - l[0][0]) * kx);
-      const along = added.filter(([a, b]) => Math.abs(Math.sin(Math.atan2((b[1] - a[1]) * 111320, (b[0] - a[0]) * kx) - an)) < 0.5);
+      const along = (roadsWere && roadsWere.back && roadsWere.back.includes(l) ? [] : added).filter(([a, b]) => Math.abs(Math.sin(Math.atan2((b[1] - a[1]) * 111320, (b[0] - a[0]) * kx) - an)) < 0.5);
       kept.push(...(along.length ? cutLines([l], nearLines(along, 25)) : [l]));
     }
     if (freed && freed.length) kept.push(...cutLines(planStreets(z, z.polygon, roadSegmentsFor(z.polygon), kx, 111320), (q) => !inAnyRing(q, freed)));
@@ -5371,6 +5635,19 @@
     stampEdits(z);
     return lost;
   }
+  // An earlier save was loaded: streets drawn or removed after it are undone, and so is the ground there.
+  function rewindStreets() {
+    const L = state.ledger, was = state.rewound;
+    state.rewound = null;
+    if (!L || !was || !(was.streets.length || was.roads.length)) return;
+    for (const z of liveZones(L)) {
+      const drawn = was.streets.filter((l) => lineTouches(l, z.polygon)), back = was.roads.filter((c) => lineTouches(c.pts, z.polygon));
+      if (!z.towers || !(drawn.length || back.length)) continue;
+      reflowZone(z, zoneUserStreets(z).concat(drawn), null, { shut: [], opened: segsOf(back.map((c) => c.pts)), back: back.filter((c) => c.gen).map((c) => c.pts) });
+    }
+    saveLedger();
+    refreshMap(true);
+  }
   const lostNote = (n) => (n ? " " + n + (n === 1 ? " edited building was" : " edited buildings were") + " in the way and had to go." : "");
   function saveStreets() {
     finishStreet();
@@ -5380,17 +5657,22 @@
     const t = nowT();
     const before = new Map(liveZones(L).map((z) => [z.id, zoneUserStreets(z)]));
     L.userStreets = keepTimes(L.userStreets || [], d.lines.filter((l) => l.length >= 2).map(roundPts), t);
+    const cid = (c) => JSON.stringify(c.pts), wasShut = L.closedRoads || [], nowShut = d.closed || [];
+    const oldIds = new Set(wasShut.map(cid)), newIds = new Set(nowShut.map(cid));
+    const shut = nowShut.filter((c) => !oldIds.has(cid(c))), opened = wasShut.filter((c) => !newIds.has(cid(c)));
+    L.closedRoads = nowShut.map((c) => ({ pts: c.pts, w: c.w, gen: c.gen, t: c.t != null ? c.t : t }));
     cityChanged();
     const redone = [];
     let lost = 0;
+    const here = (z, list) => segsOf(list.map((c) => c.pts).filter((p) => outlinesOf(z).some((o) => lineTouches(p, o))));
     for (const z of liveZones(L))
-      if (JSON.stringify(zoneUserStreets(z)) !== JSON.stringify(before.get(z.id))) {
-        lost += reflowZone(z, before.get(z.id)).length;
+      if (JSON.stringify(zoneUserStreets(z)) !== JSON.stringify(before.get(z.id)) || here(z, shut.concat(opened)).length) {
+        lost += reflowZone(z, before.get(z.id), null, { shut: here(z, shut), opened: here(z, opened), off: shut.filter((c) => c.gen).map((c) => c.pts), back: opened.filter((c) => c.gen && lineTouches(c.pts, z.polygon)).map((c) => c.pts) }).length;
         redone.push(z.name);
       }
     saveLedger();
     cancelDrawing();
-    notify(L.userStreets.length + (L.userStreets.length === 1 ? " street" : " streets") + " saved" + (redone.length ? "; " + "buildings along them adjusted in " + redone.join(", ") + "." + lostNote(lost) : ". Zones you draw over them will use them."));
+    notify(L.userStreets.length + (L.userStreets.length === 1 ? " street" : " streets") + " saved" + (L.closedRoads.length ? ", " + L.closedRoads.length + " removed" : "") + (redone.length ? "; " + "buildings along them adjusted in " + redone.join(", ") + "." + lostNote(lost) : ". Zones you draw over them will use them."));
   }
   function saveProtected() {
     finishArea();
@@ -5498,7 +5780,7 @@
     const loc = [e.lngLat.lng, e.lngLat.lat];
     if (d.phase === "streets" && d.erase) {
       const i = lineAt(d.lines, loc, e.point);
-      if (i < 0) return notify("Click on one of your streets to erase it.");
+      if (i < 0) return toggleCityBlock(loc, e.point);
       setDraw({ lines: d.lines.filter((_, j) => j !== i), hover: null });
       return refreshDrawLayer();
     }
@@ -5516,14 +5798,48 @@
     }
   }
   // the drawn street nearest a click, within about 12 px (or 15 m without a map)
-  function lineAt(lines, loc, px) {
-    const map = getMap();
-    const lat0 = loc[1], kx = 111320 * Math.cos(lat0 * RAD), ky = 111320;
-    let tol = 15;
-    if (map && px && map.unproject) {
-      const q = safe(() => map.unproject([px.x + 12, px.y]), null);
-      if (q) tol = Math.max(3, Math.abs(q.lng - loc[0]) * kx);
+  function clickReach(loc, px) {
+    // 12 screen pixels, in metres
+    const map = getMap(), q = map && px && map.unproject && safe(() => map.unproject([px.x + 12, px.y]), null);
+    return q ? Math.max(3, Math.abs(q.lng - loc[0]) * 111320 * Math.cos(loc[1] * RAD)) : 15;
+  }
+  // Erasing: the city's street at loc, if a zone reaches it. One already closed is reopened by a click.
+  function cityBlockHere(loc, px) {
+    const b = cityBlockAt(loc, clickReach(loc, px));
+    return b && liveZones(state.ledger).some((z) => outlinesOf(z).some((o) => lineTouches(b.pts, o))) ? b : null;
+  }
+  // The streets the mod laid out in zones (not the player's), except those removed in this edit
+  function gridStreets() {
+    const d = state.draw, off = new Set((d.closed || []).filter((c) => c.gen).map((c) => JSON.stringify(c.pts)));
+    return (d.grid || []).filter((l) => !off.has(JSON.stringify(l)));
+  }
+  function gridOf(z) {
+    const mine = nearLines(segsOf(zoneUserStreets(z)), 2);
+    return (z.streets || []).filter((l) => !l.every(mine) || !l.slice(1).every((q, i) => mine([(q[0] + l[i][0]) / 2, (q[1] + l[i][1]) / 2])));
+  }
+  const offLine = (loc, l) => Math.min(...segsOf([l]).map(([a, b]) => segDistance(loc, a, b, 111320 * Math.cos(loc[1] * RAD), 111320).d));
+  // the generated street or city block at loc, whichever is closer: { g: index in grid or -1, b: block or null }
+  function streetHere(grid, loc, px) {
+    const g = lineAt(grid, loc, px), b = cityBlockHere(loc, px);
+    return g >= 0 && (!b || offLine(loc, grid[g]) <= offLine(loc, b.pts)) ? { g, b: null } : { g: -1, b };
+  }
+  function toggleCityBlock(loc, px) {
+    const d = state.draw, grid = gridStreets(), { g, b } = streetHere(grid, loc, px), off = (d.closed || []).filter((c) => c.gen), oi = g < 0 ? lineAt(off.map((c) => c.pts), loc, px) : -1, o = oi >= 0 && (!b || offLine(loc, off[oi].pts) <= offLine(loc, b.pts)) ? oi : -1;
+    if (g >= 0 || o >= 0) {
+      setDraw({ closed: g >= 0 ? (d.closed || []).concat([{ pts: grid[g], w: 6, gen: 1 }]) : d.closed.filter((c) => c !== off[o]) });
+      return refreshDrawLayer();
     }
+    if (!b) return notify(roads.index ? "Click one of your streets, or a city street in a TOD zone." : "Click one of your streets to erase it. The city's streets could not be read.");
+    const keys = new Set();
+    for (let i = 1; i < b.pts.length; i++) keys.add(roadKey(b.pts[i - 1], b.pts[i]));
+    const isIt = (c) => c.pts.some((q, i) => i && keys.has(roadKey(c.pts[i - 1], q)));
+    const closed = d.closed || [];
+    setDraw({ closed: closed.some(isIt) ? closed.filter((c) => !isIt(c)) : closed.concat([b]) });
+    refreshMap(true);
+    refreshDrawLayer();
+  }
+  function lineAt(lines, loc, px) {
+    const lat0 = loc[1], kx = 111320 * Math.cos(lat0 * RAD), ky = 111320, tol = clickReach(loc, px);
     let best = -1, bd = tol;
     lines.forEach((l, i) => {
       for (let k = 1; k < l.length; k++) {
@@ -5572,7 +5888,8 @@
     }
     if (state.draw.phase === "streets" && state.draw.erase && e && e.lngLat) {
       const i = lineAt(state.draw.lines, [e.lngLat.lng, e.lngLat.lat], e.point);
-      if (i !== state.draw.hoverLine) ((state.draw.hoverLine = i), refreshDrawLayer());
+      const at = [e.lngLat.lng, e.lngLat.lat], grid = i < 0 ? gridStreets() : [], hit = i < 0 ? streetHere(grid, at, e.point) : null, b = !hit ? null : hit.g >= 0 ? { pts: grid[hit.g] } : hit.b, k = b ? b.pts.join() : "";
+      if (i !== state.draw.hoverLine || k !== (state.draw.hoverRoad ? state.draw.hoverRoad.join() : "")) ((state.draw.hoverLine = i), (state.draw.hoverRoad = b && b.pts), refreshDrawLayer());
       return;
     }
     if ((state.draw.phase !== "shape" && state.draw.phase !== "streets" && state.draw.phase !== "protect") || !e || !e.lngLat) return;
@@ -5585,6 +5902,7 @@
     return mapRef || safe(() => api.utils.getMap(), null);
   }
   const isDark = () => safe(() => api.ui.getResolvedTheme(), "dark") === "dark";
+  const landColor = () => mapColors().background || (isDark() ? "#02040a" : "#f2f2f2");
   const mapColors = () => safe(() => api.gameState.getMapColors(isDark()), null) || {};
 
   function sitesData() {
@@ -5618,20 +5936,44 @@
     const t = nowT();
     if (L)
       for (const z of liveZones(L)) {
-        const p = newLotFrac(z, t);
-        const fps = zoneFootprints(z);
-        const n = fps.length;
+        const fps = zoneFootprints(z), stage = lotStages(z, t);
         for (const o of standingLegacy(z, t))
           if (!lotGone(z, o)) for (const pt of towerMassing(o.ring, lotH(z, o), 0, o.lm, lotOv(z, o))) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [pt.ring].concat(pt.holes || []) }, properties: { base: Math.round(pt.base * 10) / 10, height: Math.round(pt.top * 10) / 10, k: pt.k, done: 1 } });
         fps.forEach((fp, i) => {
-          const local = lotStage(p, i, n);
+          const local = stage(fp, i);
           if (local <= 0 || lotGone(z, fp)) return;
-          const ov = lotEdit(z, fp);
+          const ov = lotOv(z, fp);
           const H = lotH(z, fp);
           const parts = local >= 1 ? towerMassing(fp.ring, H, 0, fp.lm, ov) : constructionMassing(fp.ring, H, Math.max(3, H * local), fp.lm, ov);
           for (const pt of parts) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [pt.ring].concat(pt.holes || []) }, properties: { base: Math.round(pt.base * 10) / 10, height: Math.round(pt.top * 10) / 10, k: pt.k, done: local >= 1 ? 1 : 0 } });
         });
       }
+    return { type: "FeatureCollection", features };
+  }
+  // Closed city streets, painted in the land's colour. Ends stop short of the streets still open there.
+  function closedData() {
+    const L = state.ledger, features = [], edit = state.draw.phase === "streets";
+    const list = !L ? [] : edit ? state.draw.closed || [] : L.closedRoads || [];
+    const zones = list.length ? liveZones(L) : [];
+    const shut = new Set();
+    for (const c of list) for (let i = 1; i < c.pts.length; i++) shut.add(roadKey(c.pts[i - 1], c.pts[i]));
+    for (const c of list) {
+      if (c.gen || !zones.some((z) => outlinesOf(z).some((o) => lineTouches(c.pts, o)))) continue; // its zone is gone
+      const cutEnd = (pts) => {
+        const open = roadsAt(pts[0]).filter((sg) => !shut.has(roadKey(sg[0], sg[1])));
+        let left = open.length ? Math.max(...open.map((sg) => sg[2])) * 0.8 : 0;
+        const out = pts.slice();
+        while (left > 0 && out.length >= 2) {
+          const d = distM(out[0], out[1]);
+          if (d > left) { const k = left / d; out[0] = [out[0][0] + (out[1][0] - out[0][0]) * k, out[0][1] + (out[1][1] - out[0][1]) * k]; return out; }
+          left -= d;
+          out.shift();
+        }
+        return out;
+      };
+      const pts = cutEnd(cutEnd(c.pts).reverse());
+      if (pts.length >= 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: pts }, properties: { w: c.w * 2 + 4 } });
+    }
     return { type: "FeatureCollection", features };
   }
   function streetsData() {
@@ -5669,6 +6011,9 @@
     if (d.phase === "streets") {
       if (state.ledger) for (const z of liveZones(state.ledger)) for (const ring of outlinesOf(z)) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(ring)] }, properties: { kind: "zoneEdge" } });
       d.lines.forEach((l, i) => features.push({ type: "Feature", geometry: { type: "LineString", coordinates: l }, properties: { kind: d.erase && i === d.hoverLine ? "streetDel" : "street" } }));
+      for (const l of gridStreets()) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: l }, properties: { kind: "grid" } });
+      for (const c of d.closed || []) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: c.pts }, properties: { kind: "closed" } });
+      if (d.erase && d.hoverRoad) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: d.hoverRoad }, properties: { kind: "streetDel" } });
       const cur = d.verts.concat(d.hover && d.verts.length ? [d.hover] : []);
       if (cur.length >= 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: cur }, properties: { kind: "street" } });
       d.verts.forEach((v) => features.push({ type: "Feature", geometry: { type: "Point", coordinates: v }, properties: { kind: "vertex" } }));
@@ -5703,7 +6048,22 @@
 
   function layerSpecs() {
     const roadColor = roadColorNow();
+    const pxPerM = (zoom) => (512 * Math.pow(2, zoom)) / (40075016 * Math.cos((safe(() => getMap().getCenter().lat, 40) || 40) * RAD));
     return [
+      {
+        src: SRC.closed,
+        spec: {
+          id: LYR.closed,
+          type: "line",
+          source: SRC.closed,
+          layout: { "line-cap": "butt", "line-join": "round" },
+          paint: {
+            "line-color": landColor(),
+            "line-width": ["interpolate", ["exponential", 2], ["zoom"]].concat(...[10, 12, 14, 16, 18, 20, 22].map((q) => [q, ["max", 3, ["*", ["get", "w"], pxPerM(q)]]])),
+          },
+        },
+        anchor: true,
+      },
       {
         src: SRC.streets,
         spec: {
@@ -5747,8 +6107,8 @@
           source: SRC.draw,
           filter: ["!=", ["get", "kind"], "vertex"],
           paint: {
-            "line-color": ["match", ["get", "kind"], "street", "#7dd3fc", "streetDel", "#ef4444", "pick", "#f87171", "pickSel", "#ef4444", "bpick", "#fbbf24", "bsel", "#f59e0b", "bgone", "#94a3b8", "protect", "#4ade80", "zoneEdge", "rgba(167, 139, 250, 0.6)", "r400", "rgb(168, 202, 168)", "r800", "rgba(168, 202, 168, 0.6)", "r1200", "rgba(168, 202, 168, 0.3)", "#a78bfa"],
-            "line-width": ["match", ["get", "kind"], "shape", 2, "protect", 2, "street", 4, "streetDel", 6, "pick", 2, "pickSel", 3, "bpick", 2, "bsel", 3, 1],
+            "line-color": ["match", ["get", "kind"], "street", "#7dd3fc", "streetDel", "#ef4444", "closed", "#fb7185", "grid", "#5b8fc7", "pick", "#f87171", "pickSel", "#ef4444", "bpick", "#fbbf24", "bsel", "#f59e0b", "bgone", "#94a3b8", "protect", "#4ade80", "zoneEdge", "rgba(167, 139, 250, 0.6)", "r400", "rgb(168, 202, 168)", "r800", "rgba(168, 202, 168, 0.6)", "r1200", "rgba(168, 202, 168, 0.3)", "#a78bfa"],
+            "line-width": ["match", ["get", "kind"], "shape", 2, "protect", 2, "street", 4, "streetDel", 6, "closed", 2, "grid", 3, "pick", 2, "pickSel", 3, "bpick", 2, "bsel", 3, 1],
           },
         },
       },
@@ -5882,7 +6242,7 @@
     };
     next();
   }
-  const SOURCE_DATA = { [SRC.streets]: streetsData, [SRC.sites]: sitesData, [SRC.zones]: zonesData, [SRC.buildings]: buildingsData, [SRC.draw]: drawData };
+  const SOURCE_DATA = { [SRC.closed]: closedData, [SRC.streets]: streetsData, [SRC.sites]: sitesData, [SRC.zones]: zonesData, [SRC.buildings]: buildingsData, [SRC.draw]: drawData };
 
   // Redevelopment layers go right above the game's own buildings so tracks, stations and demand
   // circles stay on top of them.
@@ -5917,6 +6277,7 @@
           if (s && s.setData) s.setData(SOURCE_DATA[key]());
         }
       keepAboveShadows();
+      keepAboveRoads();
       refreshAir(); // also brings the airport images back if the map dropped them
       if (updateData) {
         applyHiddenBuildings();
@@ -5950,6 +6311,20 @@
     if (si < 0 || bi > si) return;
     const next = order[si + 1];
     safe(() => (next ? map.moveLayer(LYR.buildings, next) : map.moveLayer(LYR.buildings)), null);
+  }
+  // The paint over closed streets goes right on top of the game's roads: under its tracks and buildings.
+  function keepAboveRoads() {
+    const map = getMap();
+    if (!map || !map.getLayer(LYR.closed)) return;
+    const order = safe(() => (map.getLayersOrder ? map.getLayersOrder() : map.style && map.style._order), null);
+    if (!Array.isArray(order)) return;
+    let ri = -1;
+    order.forEach((id, i) => { if (/^(road-lines|roads-draped)/.test(id)) ri = i; });
+    if (ri < 0 || order[ri + 1] === LYR.closed) return;
+    // @dev-start
+    if (!keepAboveRoads.told) (keepAboveRoads.told = true), console.log(TAG + " road layers: " + order.filter((id) => /road|track|building|tod-/i.test(id)).join(", "));
+    // @dev-end
+    safe(() => (order[ri + 1] ? map.moveLayer(LYR.closed, order[ri + 1]) : map.moveLayer(LYR.closed)), null);
   }
   function syncPitch() {
     const map = getMap();
@@ -6301,8 +6676,8 @@
   // ---- editing one building: its design, size and place, or removing it
   function editableLots(z, t) {
     // everything that has started building, and the old buildings a District still keeps
-    const fps = zoneFootprints(z), p = newLotFrac(z, t);
-    return fps.filter((fp, i) => lotStage(p, i, fps.length) > 0).concat(standingLegacy(z, t));
+    const stage = lotStages(z, t);
+    return zoneFootprints(z).filter((fp, i) => stage(fp, i) > 0).concat(standingLegacy(z, t));
   }
   function buildingAt(loc) {
     if (!state.ledger) return null;
@@ -6327,6 +6702,7 @@
     const z = state.ledger && state.ledger.zones[zoneId];
     if (!z) return;
     const fp = findLot(z, key);
+    if (fp && waveWaiting(z, fp, nowT())) leaveWave(fp); // the player's own now: the round leaves it alone
     const e = Object.assign({}, (z.edits || {})[key], patch);
     if (fp) (e.at = round6(lotCenter(fp.ring))), (e.lot = { ring: fp.ring, height: fp.height, lm: fp.lm, ov: fp.ov }), fp.lm ? (e.lm = true) : delete e.lm;
     if (!e.form) delete e.form;
@@ -6622,17 +6998,18 @@
         { className: "flex flex-col gap-2" },
         h("p", { className: "text-sm" }, "Draw Streets"),
         d.erase
-          ? Steps(["Click a street to erase it. It turns red under the cursor."])
+          ? Steps(["Click a street to remove it: one of yours, one the mod added, or a block of the city's own inside a zone.", "Click a removed one (thin pink line) to bring it back.", "Then draw new streets in their place."])
           : Steps(["Click to lay out a street, anywhere on the map.", "Double-click to end it and start another.", "Right-click or Backspace removes the last point."]),
-        Small(d.lines.length + " street" + (d.lines.length === 1 ? "" : "s") + (d.verts.length ? ", drawing one with " + d.verts.length + " points" : "") + ". Only buildings along your streets change when you save."),
+        Small(d.lines.length + " street" + (d.lines.length === 1 ? "" : "s") + (d.verts.length ? ", drawing one with " + d.verts.length + " points" : "") + ((d.closed || []).length ? ", " + d.closed.length + " existing removed" : "") + ". Only buildings along streets you change are affected when you save."),
         h(OnOff, { label: "Auto grid", value: autoStreetsOn(), onChange: (v) => setSetting("autoStreets", v) }),
         Small(autoStreetsOn() ? "Open land in zones that your streets don't reach gets a generated grid." : "Zones laid out from now on only get the streets you draw."),
         h(Opt, { active: true, onClick: saveStreets }, "Save Streets"),
         h("div", { className: "grid grid-cols-2 gap-2" },
-          h(Opt, { active: !!d.erase, disabled: !d.lines.length && !d.erase, onClick: () => (finishStreet(), setDraw({ erase: !d.erase, hoverLine: -1, hover: null }), refreshDrawLayer()) }, d.erase ? "Done Erasing" : "Erase Streets"),
+          h(Opt, { active: !!d.erase, disabled: !d.lines.length && !d.erase && !roads.index, onClick: () => (finishStreet(), setDraw({ erase: !d.erase, hoverLine: -1, hoverRoad: null, hover: null }), refreshDrawLayer()) }, d.erase ? "Done Erasing" : "Erase Streets"),
           h(Opt, { disabled: d.erase || d.verts.length < 2, onClick: finishStreet }, "End Street")),
         h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: d.erase || (!d.verts.length && !d.lines.length), onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Cancel")),
-        d.lines.length ? h(Opt, { onClick: () => setDraw({ lines: [], verts: [] }) }, "Remove My Streets") : null
+        d.lines.length ? h(Opt, { onClick: () => setDraw({ lines: [], verts: [] }) }, "Remove My Streets") : null,
+        (d.closed || []).length ? h(Opt, { onClick: () => (setDraw({ closed: [] }), refreshMap(true)) }, "Bring Back Removed Streets") : null
       );
     }
     if (d.phase === "protect") {
@@ -6719,7 +7096,7 @@
       Small(
         p.model === "rezone"
           ? "A one-time fee. Private developers build it" + (p.density === "district" ? " in phases" : "") + " after " + permitDays(p) + " days of permits, faster with more riders and lines. They keep the rent; you earn the extra fares."
-          : "You pay for all of it now: " + demoDays(p) + " days of demolition, then " + conDays(p) + " of construction" + (p.density === "district" ? " in 3 phases" : "") + ". You collect the rent, about " + money(p.capacity * rentRate(p).day) + " a day when full." + ((p.lines || 1) <= 1 && p.density === "high" ? " Towers at a one-line stop cost 30% more and fill slower." : "")
+          : "You pay for all of it now: " + demoDays(p) + (demoDays(p) === 1 ? " day" : " days") + " of demolition, then " + conDays(p) + " of construction" + (p.density === "district" ? " in 3 phases" : "") + ". You collect the rent, about " + money(p.capacity * rentRate(p).day) + " a day when full." + ((p.lines || 1) <= 1 && p.density === "high" ? " Towers at a one-line stop cost 30% more and fill slower." : "")
       ),
       h(
         Opt,
@@ -6744,7 +7121,7 @@
         Small(TIERS.map((tr, i) => pct(p.tierArea[i]) + "% " + tr.label).join(" · ") + (p.tierArea[3] - p.airportArea - p.waterArea > 1 ? " · " + pct(p.tierArea[3] - p.airportArea - p.waterArea) + "% beyond 1,200 m (adds nothing)" : "") + (p.waterArea > 1 ? " · " + pct(p.waterArea) + "% water (nothing is built there)" : "")),
         Small((p.areaM2 / 10000).toFixed(1) + " ha · today " + fmt(p.existingR) + " residents, " + fmt(p.existingJ) + " jobs"),
         Small("That room is " + (zoneShare(p.density, p.effArea, p.lines) * 100).toFixed(2) + "% of the city's population, set by the land near stations, the lines that stop there and the city's growth rate."),
-        Small("Rents here are about $" + Math.round(rentRate(p).day) + " per person a day (" + rentArea(rentRate(p).area) + ").")
+        Small("Rents here are about " + rentText(rentRate(p)) + " per person a day (" + rentArea(rentRate(p).area) + ").")
       )
     );
   }
@@ -6760,6 +7137,7 @@
     const canFund = z.model === "rezone" && built < z.capacity;
     const mi = mergeInfo(z);
     const accel = accelInfo(z, t);
+    const round = safe(() => roundInfo(z), null), done = zoneDone(z, t);
     // the card folds down to its header, status and progress bar; opening it also shows the zone on the map
     const key = "card-" + z.id;
     const open = !!openLists[key];
@@ -6775,7 +7153,7 @@
         h("span", { className: "text-sm font-medium truncate" }, (open ? "\u25BE " : "\u25B8 ") + z.name),
         h("span", { className: "text-xs text-muted-foreground" }, (z.model === "build" ? "Funded · " : "Rezoned · ") + (DENSITIES[z.density] || DENSITIES.high).label + " · " + (ZONE_TYPES[z.type] || ZONE_TYPES.mixed).label + " · " + (z.lines || 1) + (z.lines > 1 ? " lines" : " line"))
       ),
-      h(React.Fragment, { key: "stage" }, Small(stage.text + (built > 0 ? " · " + Math.round((100 * occ) / built) + "% occupied" : "") + (day.r + day.j > 0 ? " · +" + fmt(day.r + day.j) + " people last day" : ""))),
+      h(React.Fragment, { key: "stage" }, Small(stage.text + (built > 0 ? " · " + Math.round((100 * occ) / built) + "% occupied" : "") + (day.r + day.j > 0 ? " · +" + fmt(day.r + day.j) + " people last day" : "") + (round && done ? " · new transit" : ""))),
       UI.Progress ? h(UI.Progress, { key: "bar", value: Math.round((100 * built) / z.capacity), className: "h-1" }) : null,
     ];
     if (!open) return h("div", { className: "flex flex-col gap-2 rounded border p-2 shrink-0" }, ...summary);
@@ -6786,19 +7164,30 @@
       ...summary,
       Small("Last day: +" + fmt(day.r) + " residents · +" + fmt(day.j) + " jobs" + (z.model === "build" ? " · " + money(zoneRentDay(z)) + " rent" : "")),
       Small("So far: +" + fmt(z.occR) + " residents · +" + fmt(z.occJ) + " jobs of " + fmt(z.capacity) + " · spent " + money(z.spent || 0) + (z.earned > 0 ? " · earned " + money(z.earned) : "")),
-      Small("Rent: " + (z.model === "build" ? "" : "none while rezoned. Funded, it would be ") + "$" + Math.round(rate.day) + " per person a day (" + rentArea(rate.area) + ")"),
+      Small("Rent: " + (z.model === "build" ? "" : "none while rezoned. Funded, it would be ") + rentText(rate) + " per person a day (" + rentArea(rate.area) + ")"),
       // @dev-start
       h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { onClick: () => advanceZone(z.id, 14) }, "Test: +14 Days"), h(Opt, { onClick: () => completeZone(z.id) }, "Test: Finish")),
       // @dev-end
       accel
         ? h(Ask, {
             id: "accel-" + z.id,
-            label: (accel.permits ? accel.label : "Skip " + ACCEL_DAYS + " Days") + " (" + money(accel.cost) + ")",
+            label: (accel.permits ? accel.label : "Skip " + accel.shown.replace("day", "Day")) + " (" + money(accel.cost) + ")",
             text: accel.permits ? "Building can start now, " + accel.shown + " sooner, for " + money(accel.cost) + "." : accel.label + " move this zone " + accel.shown + " ahead for " + money(accel.cost) + ". The rest of the game doesn't skip.",
             yes: "Pay " + money(accel.cost),
             onYes: () => accelerateZone(z.id),
           })
         : null,
+      round && done
+        ? h(Ask, {
+            id: "round-" + z.id,
+            label: "New Round (" + money(round.cost) + ")",
+            text: round.what + " since this zone was planned, so there's room for " + fmt(round.capacity) + " people, up from " + fmt(z.capacity) + ". Some buildings are replaced by taller ones, nearest the new transit first. Buildings you edited stay." + (z.model === "build" ? "" : " Permits take " + permitDays(z) + " days."),
+            yes: "Pay " + money(round.cost),
+            onYes: () => startRound(z.id),
+          })
+        : round
+          ? Small("This zone has " + round.what + ". Once it is finished you can start a new round of building.")
+          : null,
       canFund
         ? h(Ask, {
             id: "fund-" + z.id,
@@ -6949,7 +7338,7 @@
                 L.moved > 0 ? ["Of these, moved from elsewhere in the city", fmt(today.moved), fmt(L.moved), true] : null,
                 rentAll > 0 || rentDay > 0 ? ["Rent from funded zones", money(rentDay), money(rentAll)] : null,
               ]),
-              rentAll > 0 || rentDay > 0 ? Small("Rent is also under Revenue in the Financial Terminal, and TOD costs are under Other.") : null,
+              rentAll > 0 || rentDay > 0 ? Small("Each day pays a month of rent. It is also under Revenue in the Financial Terminal, and TOD costs are under Other.") : null,
               status ? Small(status) : null,
               Divider()
             ),
@@ -7218,7 +7607,7 @@
   }));
 
   // internals for the automated tests (only when the test harness asks for them)
-  if (DEV || window.__TOD_TEST__) window.__TOD = { runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves, pickAt, deleteProtected, lineAt, crownZone, densityAllowed, hubOf, zoneShare, costPerPerson, autoStreetsOn, renameZone, buildingColors, roadColorNow, applyColors, buildingAt, setBuildingEdit, startPickBuilding, selectedBuilding, lotEdit, lotRing, editKey, buildingsData, scaleRing, remapEdits, lotH, moveBuilding, lotGone, lotCenter, editableLots, rentLog, rentSince, rentForRange, lastDay, zoneRentDay, rentRate, joinOutlines, pointInPolygon, waterOver, isWater, lotInWater, checkWater, mergeSkip, outlinesOf, zonesData, operatingStations, fillZone, zoneFootprints, indexRoads, openLists, fillZones, reflowZone, stampEdits, pinnedLots };
+  if (DEV || window.__TOD_TEST__) window.__TOD = { gridOf, cityBlockAt, closedData, roadsInPolygon, roundInfo, startRound, lotStages, tellRounds, runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves, pickAt, deleteProtected, lineAt, crownZone, densityAllowed, hubOf, zoneShare, costPerPerson, autoStreetsOn, renameZone, buildingColors, roadColorNow, applyColors, buildingAt, setBuildingEdit, startPickBuilding, selectedBuilding, lotEdit, lotRing, editKey, buildingsData, scaleRing, remapEdits, lotH, moveBuilding, lotGone, lotCenter, editableLots, rentLog, rentSince, rentForRange, lastDay, zoneRentDay, rentRate, joinOutlines, pointInPolygon, waterOver, isWater, lotInWater, checkWater, mergeSkip, outlinesOf, zonesData, operatingStations, fillZone, zoneFootprints, indexRoads, openLists, fillZones, reflowZone, stampEdits, pinnedLots };
   // @dev-start
   Object.assign(window.__TOD, { completeZone, wipeTod });
   // @dev-end
