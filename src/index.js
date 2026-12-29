@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.7";
+  const MOD_VERSION = "1.0.8";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag
@@ -530,6 +530,7 @@
     pace: "normal",
     cycleDays: 1, // daily: growth trickles in like a real city
     showOverlay: true,
+    linesBehind: true, // buildings hide the transit lines behind them in tilted views
     showAirport: false, // colour the airport height limits on the map (the limits always apply)
     buildingStyle: "blend",
     roadStyle: "game", // game: the map's road colour; classic: the mod's blue; custom: roadColor
@@ -557,7 +558,9 @@
     zoneClear: "tod-zone-cleared",
     buildings: "tod-buildings-3d",
     streets: "tod-streets-line",
+    streetsOver: "tod-streets-over",
     closed: "tod-closed-streets",
+    roads3d: "tod-roads-3d",
     zoneLine: "tod-zone-outline",
     protectFill: "tod-protected-fill",
     drawFill: "tod-draw-fill",
@@ -929,6 +932,7 @@
   // the same /data/<CITY>/roads.geojson its local data server hands to the game.
   const ROAD_CELL = 0.002; // degrees, about 200 m
   const ROAD_CLEAR = { highway: 16, major: 10, minor: 6 };
+  const ROAD_HALF_M = { highway: 6, major: 4, medium: 3, minor: 2, pedestrian: 1 }; // half the width the game draws them
   const roads = { city: null, index: null, loading: null, source: null };
   const roadCell = (x, y) => Math.floor(x / ROAD_CELL) + ":" + Math.floor(y / ROAD_CELL);
   function cityCode() {
@@ -973,9 +977,10 @@
       if (!g || pr.structure === "tunnel") continue; // towers can sit over tunnels
       const clear = ROAD_CLEAR[pr.roadClass] || ROAD_CLEAR.minor;
       const lines = g.type === "LineString" ? [g.coordinates] : g.type === "MultiLineString" ? g.coordinates : [];
-      for (const line of lines)
+      for (const line of lines) {
+        const road = { name: pr.name, line, half: ROAD_HALF_M[pr.roadClass] || ROAD_HALF_M.minor }; // what the game puts one street name on
         for (let i = 1; i < line.length; i++) {
-          const a = line[i - 1], b = line[i], sg = [a, b, clear];
+          const a = line[i - 1], b = line[i], sg = [a, b, clear, road];
           const x0 = Math.floor(Math.min(a[0], b[0]) / ROAD_CELL), x1 = Math.floor(Math.max(a[0], b[0]) / ROAD_CELL);
           const y0 = Math.floor(Math.min(a[1], b[1]) / ROAD_CELL), y1 = Math.floor(Math.max(a[1], b[1]) / ROAD_CELL);
           for (let x = x0; x <= x1; x++)
@@ -987,6 +992,7 @@
             }
           n++;
         }
+      }
     }
     return { index, n };
   }
@@ -1008,6 +1014,7 @@
           if (roads.city !== code) return false;
           roads.index = index;
           roads.source = url;
+          setTimeout(guard("roads read", redrawStreets), 0); // where streets end depends on them
           console.log(TAG + " read " + n + " road segments for " + code);
           return true;
         } catch (e) {
@@ -1062,7 +1069,10 @@
           const d = segDistance(loc, sg[0], sg[1], kx, 111320).d;
           if (d < bd) (bd = d), (best = sg);
         }
-    if (!best) return null;
+    return best && blockOf(best);
+  }
+  // The whole block a piece of road is part of: from junction to junction
+  function blockOf(best) {
     const used = new Set([best]), pts = [best[0], best[1]];
     const walk = (add, end) => {
       for (let n = 0; n < 500; n++) {
@@ -1076,7 +1086,31 @@
     };
     walk((q) => pts.push(q), () => pts[pts.length - 1]);
     walk((q) => pts.unshift(q), () => pts[0]);
-    return { pts, w: Math.max(...[...used].map((sg) => sg[2])) };
+    return { pts, w: Math.max(...[...used].map((sg) => sg[2])), segs: used };
+  }
+  // Every block of the city's streets that comes near a box [x0, y0, x1, y1], without the freeways.
+  // seen (piece of road -> its block) is kept while the box is dragged.
+  // Gives up (null) when there are more than max.
+  function blocksNear(box, seen, max) {
+    const out = new Set(), [x0, y0, x1, y1] = box.map((v) => Math.floor(v / ROAD_CELL));
+    if (!roads.index) return [];
+    const add = (list) => {
+      for (const sg of list || []) {
+        let b = seen.get(sg);
+        if (!b) {
+          const { pts, w, segs } = blockOf(sg);
+          b = { pts, w };
+          segs.forEach((q) => seen.set(q, b));
+        }
+        if (b.w < ROAD_CLEAR.highway) out.add(b);
+      }
+      return out.size > max;
+    };
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > roads.index.size) {
+      for (const list of roads.index.values()) if (add(list)) return null;
+    }
+    else for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) if (add(roads.index.get(x + ":" + y))) return null;
+    return [...out];
   }
   // Zones laid out before the roads could be read get laid out again, once.
   function fillOldZoneGaps() {
@@ -1541,10 +1575,12 @@
         const nf = { ring: ringOf(n), height: fp.height, ov: Object.assign({ w: o.hu }, fp.ov) };
         if (!nf.ov.seed) nf.ov.seed = hashRing(fp.ring);
         if (fp.lm) nf.lm = fp.lm;
+        for (const k of ["wi", "h0", "h1", "s0"]) if (fp[k] != null) nf[k] = fp[k];
         if (e) {
           const ne = Object.assign({}, e, { at: round6(lotCenter(nf.ring)) });
           delete ne.mv;
           delete ne.ws;
+          delete ne.wd;
           delete ne.lot;
           delete z.edits[editKey(fp)];
           ne.pin = true; // still the player's building, even if moving it was the only edit
@@ -1561,7 +1597,7 @@
       o.fp = t;
       o.fixed = !!(e || t.lm || !mine);
       solid.push(o);
-      if (e && !e.gone && (e.ws || e.mv)) solid.push(Object.assign(index(asLot(lotRing(z, t))), { fixed: true }));
+      if (e && !e.gone && (e.ws || e.wd || e.mv)) solid.push(Object.assign(index(asLot(lotRing(z, t))), { fixed: true }));
     }
     const tryLot = (o) => {
       if (!fits(o)) return false;
@@ -2051,17 +2087,59 @@
     const r = resizeZone(z, round100(oldCap * ratio), t, "raise the limit");
     if (!r) return;
     if (z.openCap) z.openCap = round100(z.openCap * ratio);
+    const wasMax = z.maxHeight || null;
     z.maxHeight = v;
     notify(z.name + ": height limit " + limitLabel(v) + ", room for " + fmt(r.cap) + " people (was " + fmt(oldCap) + ")" + (r.paid ? ", cost " + money(r.paid) : r.refund ? ", " + money(r.refund) + " refunded" : "") + ".");
-    z.towers = null; // same lots, new heights
-    zoneFootprints(z);
+    const short = z.towers && (builtNow > 0 || z.edits) ? relimitTowers(z, wasMax) : ((z.towers = null), zoneFootprints(z), null);
+    if (short) notify("The signature building stops at " + short + " m, the most its base can carry. Give it a wider base under Edit a Building to go higher.");
     saveLedger();
     emit();
     refreshMap(true);
   }
+  // A new limit on a zone that has buildings: every one keeps its place, footprint and design, and only
+  // the towers' heights follow the limit. The player's own buildings aren't touched. Heights are always
+  // worked out from the ones the zone was laid out with (fp.hb), so putting a limit back brings them back.
+  // Returns the signature building's height if its base is too slim for the limit.
+  function relimitTowers(z, wasMax) {
+    const usual = DENSITIES[z.density].height[1], top = (m) => Math.min(m || Math.max(usual, wasMax || 0), z.heightCap || Infinity, MAX_BUILDING_M);
+    const ref = top(wasMax), now = top(z.maxHeight), lots = [];
+    let short = null;
+    for (const fp of z.towers) {
+      const h = fp.wi != null && fp.h1 ? fp.h1 : fp.height;
+      if (!fp.hb || fp.hb[2] !== h) fp.hb = [h, ref, h];
+      if (!lotEdit(z, fp)) lots.push(fp);
+    }
+    const set = (fp, h) => {
+      if (h !== fp.hb[0]) h = Math.round(h);
+      if (h === fp.hb[2]) return;
+      if (fp.hb[0] >= 45) fp.ov = Object.assign({}, fp.ov, { form: (fp.ov && fp.ov.form) || towerMassing(fp.ring, fp.hb[2], 0, fp.lm, fp.ov).form }); // the design it has
+      if (fp.wi != null && fp.h1) fp.h1 = h;
+      fp.height = h;
+      fp.hb = [fp.hb[0], fp.hb[1], h];
+    };
+    // how tall this base can go: slimmer for the signature building than for the others
+    const most = (fp, slim) => { const f = ringFrame(fp.ring); return Math.min(now, airAt(lotCenter(fp.ring)), Math.max(fp.hb[0], 2 * slim * Math.min(f.lu, f.lv))); };
+    const towers = lots.filter((fp) => fp.hb[0] >= 45).sort((a, b) => b.hb[0] - a.hb[0]);
+    // a zone that never had a signature building: its best-placed tower goes up to a higher limit
+    const sig = towers.find((fp) => fp.lm) || (now > ref && !z.towers.some((fp) => fp.lm) ? towers.slice().sort((a, b) => most(b, LANDMARK_SLENDER) - most(a, LANDMARK_SLENDER))[0] : null);
+    if (sig) {
+      const h = sig.hb[1] === now ? sig.hb[0] : Math.min(z.maxHeight ? now : sig.hb[0], most(sig, LANDMARK_SLENDER));
+      set(sig, h);
+      if (z.maxHeight && h < Math.min(now, airAt(lotCenter(sig.ring))) * 0.98) short = Math.round(h);
+    }
+    towers.filter((fp) => fp !== sig).forEach((fp, i) => {
+      // taller ones stay rare: the k-th tallest reaches less (see crownZone), but none loses height to a higher limit
+      const [h0, was] = fp.hb, k = now / was, rare = z.maxHeight ? Math.max(LANDMARK_FREE_M, now * 0.85 * Math.pow(i + 1, -0.4)) : Infinity;
+      set(fp, k === 1 ? h0 : k > 1 ? Math.min(most(fp, 9), Math.max(h0, Math.min(h0 * k, rare))) : Math.min(most(fp, 9), Math.max(45, h0 * k)));
+    });
+    for (const fp of lots) if (fp.hb[0] < 45) set(fp, Math.min(fp.hb[0], now));
+    legacyHitCache.delete(z.towers);
+    scheduleScan(300);
+    return short;
+  }
   // Changes a zone's room for people. Funded zones pay for added space and get unbuilt space
   // refunded; what is built stays, and construction keeps its finish date. Null if unaffordable.
-  function resizeZone(z, want, t, what) {
+  function resizeZone(z, want, t, what, stays) { // stays: what is left of the built space, if some of it goes
     const builtNow = zoneBuiltNow(z, t);
     const occ = (z.occR || 0) + (z.occJ || 0);
     const oldCap = z.capacity;
@@ -2083,14 +2161,15 @@
         z.spent = Math.max(0, (z.spent || 0) - refund);
       }
       // keep what is built and when it finishes; extra space on a finished zone gets built now
-      const bn = Math.min(builtNow, cap);
+      const bn = Math.min(stays != null ? stays : builtNow, cap);
       const pr = clamp(((t - z.buildStartT) / DAY - demoDays(z)) / conDays(z), 0, 1);
       if (pr >= 1) {
         z.buildFrom = bn;
         if (cap > bn) z.buildStartT = t - demoDays(z) * DAY;
-      } else if (pr > 0) z.buildFrom = clamp((bn - cap * pr) / (1 - pr), 0, bn);
+      } else if (pr > 0 && stays != null && cap > oldCap) (z.buildFrom = bn), (z.buildStartT = t - demoDays(z) * DAY); // the crews carry on from here with the bigger plan
+      else if (pr > 0) z.buildFrom = clamp((bn - cap * pr) / (1 - pr), 0, bn);
       else z.buildFrom = Math.min(z.buildFrom || 0, cap);
-    } else z.built = Math.min(z.built || 0, cap);
+    } else z.built = Math.min(stays != null ? stays : z.built || 0, cap);
     z.capacity = cap;
     return { cap, paid, refund };
   }
@@ -2113,8 +2192,13 @@
     (x /= pts.length), (y /= pts.length);
     return ring.map(([a, b]) => [x + (a - x) * k, y + (b - y) * k]);
   }
+  // the same building in the same spot and direction, [width, depth] metres
+  function sizedRing(ring, wd) {
+    const f = ringFrame(ring);
+    return subRect(f, -wd[0] / 2 / f.lu, wd[0] / 2 / f.lu, -wd[1] / 2 / f.lv, wd[1] / 2 / f.lv);
+  }
   // The player's edits to single buildings live on the zone, keyed by the lot they stand on:
-  // z.edits[key] = { form, ws, h, mv, gone, at, lm }: a design, a width scale, a height, how far it was
+  // z.edits[key] = { form, wd, ws, h, mv, gone, at, lm }: a design, its width and depth in metres (ws: a scale, from before 1.0.8), a height, how far it was
   // moved (in degrees), whether it was removed, and where its lot is. In a merged District the
   // buildings kept from the old zones (z.legacy) can be edited the same way.
   const editKey = (fp) => String(hashRing(fp.ring));
@@ -2124,7 +2208,7 @@
   const round6 = (q) => [Math.round(q[0] * 1e6) / 1e6, Math.round(q[1] * 1e6) / 1e6];
   function editRing(ring, e) {
     if (!e) return ring;
-    const rg = e.ws && e.ws !== 1 ? scaleRing(ring, e.ws) : ring;
+    const rg = e.wd ? sizedRing(ring, e.wd) : e.ws && e.ws !== 1 ? scaleRing(ring, e.ws) : ring;
     return e.mv ? rg.map((q) => [q[0] + e.mv[0], q[1] + e.mv[1]]) : rg;
   }
   const lotRing = (z, fp) => editRing(fp.ring, lotEdit(z, fp));
@@ -2169,7 +2253,7 @@
       const e = lotEdit(z, fp);
       if (!e || !e.mv || !lotTouchesProtected(z, lotRing(z, fp))) continue;
       delete e.mv;
-      if (!(e.form || e.ws || e.h || e.gone)) delete z.edits[editKey(fp)];
+      if (!(e.form || e.ws || e.wd || e.h || e.gone)) delete z.edits[editKey(fp)];
     }
   }
   function hashRing(ring) {
@@ -2262,6 +2346,22 @@
     const roofBox = (cu, cv, top, s) => {
       const hu = Math.min(s, 0.92 - Math.abs(cu)), hv = Math.min(s * (f.lu / f.lv), 0.92 - Math.abs(cv));
       if (hu > 0.02 && hv > 0.02) add(boxAt(f, cu, cv, hu, hv), top, top + 2.5 + r() * 2, PART.roof);
+    };
+    // The roof a box can stand on at (cu, cv): the same surface under its whole footprint, not a courtyard,
+    // a lower wing or a party wall. The middle of the lot and other spots are tried when its own won't do.
+    const roofUnder = (cu, cv, s, tall) => { // tall: the parts, highest first, each with its box
+      const hu = Math.min(s, 0.92 - Math.abs(cu)), hv = Math.min(s * (f.lu / f.lv), 0.92 - Math.abs(cv));
+      if (hu <= 0.02 || hv <= 0.02) return null;
+      let base = null;
+      for (const a of [0, -0.98, 0.98])
+        for (const b of [0, -0.98, 0.98]) {
+          const q = boxAt(f, cu + hu * a, cv + hv * b, 0.001, 0.001)[0];
+          const on = tall.find(({ p, x0, x1, y0, y1 }) => q[0] >= x0 && q[0] <= x1 && q[1] >= y0 && q[1] <= y1 && pointInPolygon(q, p.ring) && !(p.holes || []).some((o) => pointInPolygon(q, o)));
+          const t = on ? on.p.top : 0;
+          if (base == null) base = t;
+          if (t < 5 || Math.abs(t - base) > 0.05) return null;
+        }
+      return base;
     };
     const greenRoof = (rg, top) => add(rg, top, top + 0.8, PART.green);
     const big = f.lu > 15 && f.lv > 12;
@@ -2554,7 +2654,7 @@
         const ku = Math.min(0.25, mu(0.4)), kv = Math.min(0.2, mv(0.8)), kv2 = Math.min(0.3, mv(1.8));
         plots(n).forEach(([u0, u1], i) => {
           add(subRect(f, u0, u1, -1, 1), 0, hh - (i % 2 ? 0.6 : 0), i % 3 ? PART.stone : kOf(i));
-          add(subRect(f, u0 + ku / n, u1 - ku / n, -1 + kv, 1 - kv), hh, hh + 2.4, PART.dark);
+          add(subRect(f, u0 + ku / n, u1 - ku / n, -1 + kv, 1 - kv), hh - (i % 2 ? 0.6 : 0), hh + 2.4, PART.dark);
           add(subRect(f, u0 + (2 * ku) / n, u1 - (2 * ku) / n, -1 + kv2, 1 - kv2), hh + 2.4, hh + 3.4, PART.dark);
         });
       } else if (form === "atriumhouse") {
@@ -2632,8 +2732,8 @@
       } else if (form === "loft") {
         // an old brick warehouse turned into flats: a glass rooftop addition and a water tank
         const wall = Math.max(10, H - 3.6);
-        for (let b = 0, i = 0; b < wall - 0.5 && i < 5; i++) {
-          const t2 = Math.min(wall, b + 7.2);
+        for (let b = 0, i = 0; b < wall - 0.5 && i < 8; i++) {
+          const t2 = wall - b < 7.8 ? wall : b + 7.2;
           add(subRect(f, -1, 1, -1, 1), b, t2 - (t2 < wall ? 0.6 : 0), PART.stone);
           if (t2 < wall) add(subRect(f, -1, 1, -1, 1), t2 - 0.6, t2, PART.band);
           b = t2;
@@ -2641,7 +2741,7 @@
         add(subRect(f, -0.8, 0.5, -0.6, 0.85), wall, H, PART.glass);
         const tr = Math.min(2.2, 0.28 * f.lu, 0.4 * f.lv);
         if (tr > 1) {
-          add(boxAt(f, 0.7, 0.55, Math.min(0.1, mu(0.6)), Math.min(0.1, mv(0.6))), wall, wall + 2.5, PART.dark);
+          add(boxAt(f, 0.7, 0.55, mu(tr * 0.6), mv(tr * 0.6)), wall, wall + 2.5, PART.dark);
           add(roundAt(f, 0.7, 0.55, tr, 10), wall + 2.5, wall + 6, PART.wood);
         }
       } else if (form === "bars") {
@@ -2715,7 +2815,8 @@
         // a block lifted on columns over an open ground floor, roof garden on top
         const lift = 4.5, nu = clamp(Math.round((f.lu * 2) / 7), 2, 8), cw = Math.min(0.05, mu(0.5)), cd = Math.min(0.08, mv(0.5));
         for (let i = 0; i < nu; i++) for (const cv of [-0.85, 0.85]) add(boxAt(f, -0.9 + (1.8 * i) / (nu - 1), cv, cw, cd), 0, lift, PART.white);
-        add(subRect(f, -0.4, 0.1, -0.5, 0.5), 0, lift, PART.glass);
+        const iu = 1 - Math.min(0.35, mu(3)), iv = 1 - Math.min(0.45, mv(3)); // the ground floor, set back behind the columns
+        add(subRect(f, -iu, iu, -iv, iv), 0, lift, PART.glass);
         add(subRect(f, -1, 1, -1, 1), lift, H, kOf(0));
         greenRoof(subRect(f, -0.9, 0.9, -0.85, 0.85), H);
       } else if (form === "rounded") {
@@ -2759,7 +2860,20 @@
         add(subRect(f, 1 - sw, 1, 1 - gv, 1), 0, H + 1.5, PART.dark);
       } else add(subRect(f, -1, 1, -1, 1), 0, H, body);
       parts.form = form;
-      if (r() < 0.4 && !NO_ROOF_BOX.has(form)) roofBox((r() - 0.5) * 0.8, (r() - 0.5) * 0.6, parts.length ? Math.max(...parts.map((p) => p.top)) : H, 0.15 + r() * 0.1);
+      if (r() < 0.4 && !NO_ROOF_BOX.has(form)) {
+        const ru = (r() - 0.5) * 0.8, rv = (r() - 0.5) * 0.6, rs = 0.15 + r() * 0.1;
+        // smaller where the wings are narrow; no box at all if no roof has room for it
+        const tall = parts.map((p) => {
+          let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+          for (const q of p.ring) (x0 = Math.min(x0, q[0])), (x1 = Math.max(x1, q[0])), (y0 = Math.min(y0, q[1])), (y1 = Math.max(y1, q[1]));
+          return { p, x0, x1, y0, y1 };
+        }).sort((a, b) => b.p.top - a.p.top);
+        find: for (const k of [1, 0.5, 0.3])
+          for (const [a, b] of [[ru, rv], [ru, 0.55], [ru, 0.75], [-0.75, rv], [0.75, rv], [-0.5, 0], [0.5, 0]]) {
+            const base = roofUnder(a, b, rs * k, tall);
+            if (base != null) { roofBox(a, b, base, rs * k); break find; }
+          }
+      }
       return parts;
     }
 
@@ -3155,7 +3269,8 @@
         const vb = pod + (top - pod) * fr, vt = vb + 7 + r() * 4;
         add(boxAt(f, cu, cv, hu0, hv0), b, vb, PART.glass);
         greenRoof(boxAt(f, cu, cv, hu0 * 0.98, hv0 * 0.98), vb);
-        add(boxAt(f, cu, cv, hu0 * 0.45, hv0 * 0.45), vb, vt, PART.core);
+        add(boxAt(f, cu, cv, hu0 * 0.6, hv0 * 0.6), vb, vt, PART.core);
+        for (const a of [-0.92, 0, 0.92]) for (const b2 of [-0.92, 0.92]) add(boxAt(f, cu + hu0 * a, cv + hv0 * b2, hu0 * 0.04, hv0 * 0.04), vb, vt, PART.white);
         b = vt;
       }
       add(boxAt(f, cu, cv, hu0, hv0), b, top, PART.glass);
@@ -3640,7 +3755,7 @@
   function constructionMassing(ring, H, cur, lm, ov) {
     const out = [];
     for (const p of towerMassing(ring, H, 0, lm, ov)) {
-      if (p.base >= cur || p.k === PART.spire || p.k === PART.roof || p.k === PART.green) continue;
+      if (p.base >= cur - 0.3 || p.k === PART.spire || p.k === PART.roof || p.k === PART.green) continue;
       out.push({ ring: p.ring, holes: p.holes, base: p.base, top: Math.min(p.top, cur), k: PART.core });
     }
     if (H < 20) return out;
@@ -3696,8 +3811,8 @@
     if (!force && key === colorKey) return;
     colorKey = key;
     safe(() => map.getLayer(LYR.buildings) && map.setPaintProperty(LYR.buildings, "fill-extrusion-color", buildingColorExpr()), null);
-    safe(() => map.getLayer(LYR.closed) && map.setPaintProperty(LYR.closed, "line-color", landColor()), null);
-    safe(() => map.getLayer(LYR.streets) && map.setPaintProperty(LYR.streets, "line-color", roadColorNow()), null);
+    safe(() => map.getLayer(LYR.closed) && map.setPaintProperty(LYR.closed, "line-color", closedColor()), null);
+    for (const id of [LYR.streets, LYR.streetsOver]) safe(() => map.getLayer(id) && map.setPaintProperty(id, "line-color", roadColorNow()), null);
   }
   // Streets you draw and protected areas belong to the city (L.userStreets, L.protected: {pts, t}),
   // drawn anywhere, before or after a zone exists. Each zone uses the ones that touch it.
@@ -3823,6 +3938,7 @@
   }
   function zoneFootprints(z) {
     if (!z.towers) {
+      if (z.wave && z.wave.grow) delete z.wave; // its lots are gone
       const placed = placeTowers(z, pinnedLots(z));
       if (zoneProtected(z).length) z.streets = clipLines(z, z.streets);
       z.towers = redevelopOrder(z, placed.filter((t) => !lotTouchesProtected(z, t.ring)));
@@ -3878,7 +3994,8 @@
   }
   // How far each lot is, as stage(fp, i): 0 not started, 1 finished. In a new round (z.wave) every lot has
   // a building already; the chosen ones (fp.wi: their order) keep the old one (h0) until their turn, then
-  // go up again at their new height (h1).
+  // go up again at their new height (h1). On land added to a zone nothing stood before (h0 is 0), and a
+  // building already under way when the outline changed carries on from there (s0).
   function lotStages(z, t) {
     const towers = zoneFootprints(z), n = towers.length;
     if (!z.wave) {
@@ -3886,33 +4003,33 @@
       return (fp, i) => lotStage(p, i, n);
     }
     const p = waveFrac(z, t);
-    const stage = (fp) => (fp.wi == null ? 1 : lotStage(p, fp.wi, z.wave.n));
-    for (const fp of towers) if (fp.wi != null) fp.height = stage(fp) > 0 ? fp.h1 : fp.h0;
-    return (fp) => stage(fp) || 1; // not its turn yet: the old building stands
+    const stage = (fp) => (fp.wi == null ? 1 : Math.max(fp.s0 || 0, lotStage(p, fp.wi, z.wave.n)));
+    for (const fp of towers) if (fp.wi != null) fp.height = stage(fp) > 0 || !fp.h0 ? fp.h1 : fp.h0;
+    return (fp) => stage(fp) || (fp.h0 === 0 ? 0 : 1); // not its turn yet: the old building stands, if there was one
   }
   const waveFrac = (z, t) => (z.capacity <= z.wave.from ? 1 : clamp((zoneBuiltNow(z, t) - z.wave.from) / (z.capacity - z.wave.from), 0, 1));
-  const waveWaiting = (z, fp, t) => !!z.wave && fp.wi != null && lotStage(waveFrac(z, t), fp.wi, z.wave.n) <= 0;
-  const leaveWave = (fp) => { delete fp.wi; delete fp.h0; delete fp.h1; };
+  const waveWaiting = (z, fp, t) => !!z.wave && fp.wi != null && !(fp.s0 > 0) && lotStage(waveFrac(z, t), fp.wi, z.wave.n) <= 0;
+  const leaveWave = (fp) => { delete fp.wi; delete fp.h0; delete fp.h1; delete fp.s0; };
   const legacyHitCache = new WeakMap(); // keyed by the zone's lot list, so a new layout recomputes it (never saved)
   function standingLegacy(z, t) {
     if (!z.legacy || !z.legacy.length) return [];
     const towers = zoneFootprints(z);
     let hit = legacyHitCache.get(towers);
     if (!hit || hit.length !== z.legacy.length) legacyHitCache.set(towers, (hit = legacyHits(z, towers)));
-    const p = newLotFrac(z, t), n = towers.length;
-    return z.legacy.filter((o, j) => hit[j] === Infinity || lotStage(p, hit[j], n) <= 0);
+    const stage = lotStages(z, t);
+    return z.legacy.filter((o, j) => hit[j] === Infinity || stage(towers[hit[j]], hit[j]) <= 0);
   }
   function standingBuildings(z, t) {
     // finished buildings now on the ground: kept old ones plus the zone's own completed lots
     const out = [];
     const add = (fp) => {
       if (lotGone(z, fp)) return;
-      const o = lotOv(z, fp) || {}, seed = o.seed || (o.ws || o.mv ? hashRing(fp.ring) : 0);
+      const o = lotOv(z, fp) || {}, seed = o.seed || (o.ws || o.wd || o.mv ? hashRing(fp.ring) : 0);
       out.push({ ring: lotRing(z, fp), height: lotH(z, fp), lm: fp.lm, ov: o.form || seed || o.w ? Object.assign({}, o.form ? { form: o.form } : null, seed ? { seed } : null, o.w ? { w: o.w } : null) : null });
     };
     standingLegacy(z, t).forEach(add);
     const stage = lotStages(z, t);
-    zoneFootprints(z).forEach((fp, i) => { if (z.wave || stage(fp, i) >= 1) add(fp); });
+    zoneFootprints(z).forEach((fp, i) => { if ((z.wave && fp.h0 !== 0) || stage(fp, i) >= 1) add(fp); });
     return out;
   }
 
@@ -4291,7 +4408,19 @@
         again = true;
       }
     }
-    for (const z of Object.values(L.zones)) while (z.prewave && z.prewave.t > t + 1) undoRound(z); // same for new rounds
+    // same for new rounds and changed outlines, latest first
+    for (const z of Object.values(L.zones))
+      for (;;) {
+        const w = z.prewave && z.prewave.t > t + 1 ? z.prewave.t : -1, o = z.preshape && z.preshape.t > t + 1 ? z.preshape.t : -1;
+        if (w < 0 && o < 0) break;
+        if (w > o) undoRound(z);
+        else {
+          const was = z.preshape.snapshot, merged = [z.mergedInto, z.mergedT];
+          for (const k of Object.keys(z)) delete z[k];
+          Object.assign(z, was);
+          if (merged[0]) (z.mergedInto = merged[0]), (z.mergedT = merged[1]);
+        }
+      }
     for (const id of Object.keys(L.zones)) if (L.zones[id].createdT > t + 1) delete L.zones[id];
     for (const z of Object.values(L.zones))
       if (z.extraPoints && z.extraPoints.some((x) => x.t > t + 1)) {
@@ -4610,6 +4739,7 @@
       const loc = (p && p.location) || extra.get(id);
       if (!loc) return FAR_WEIGHT;
       if (inProtected(z, loc)) return 0; // a park or historic block: left as it is
+      if (z.preshape && extra.has(id) && !pointInPolygon(loc, z.polygon)) return 0; // outside since the outline changed
       const tr = tierOf(stationDist(z, loc));
       return tr < 0 ? FAR_WEIGHT : RING_WEIGHT[tr];
     });
@@ -5300,6 +5430,7 @@
       c.at = round6(lotCenter(c.lot.ring));
       delete c.mv;
       delete c.ws;
+      delete c.wd;
     }
     let spent = z.spent || 0, earned = z.earned || 0;
     for (const g of members) {
@@ -5352,6 +5483,7 @@
       prewave: undefined,
       rise: undefined,
       seen: undefined,
+      preshape: undefined,
       premerge: { t, snapshot, members: members.map((g) => g.id) },
     });
     z.protectFrac = info.protectFrac;
@@ -5513,13 +5645,173 @@
     notify("New transit at " + names.slice(0, 3).join(", ") + (names.length > 3 ? " and " + (names.length - 3) + " more" : "") + ". Start a new round of building from the zone's card.");
   }
 
+  // ---- changing a zone's outline
+  function crossesItself(r) {
+    const n = r.length, side = (a, b, c) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+    for (let i = 0; i < n; i++)
+      for (let j = i + 2; j < n; j++) {
+        if (i === 0 && j === n - 1) continue;
+        const a = r[i], b = r[(i + 1) % n], c = r[j], d = r[(j + 1) % n];
+        if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return true;
+      }
+    return false;
+  }
+  // a building goes when its middle or two of its corners are outside
+  const lotOutside = (ring, poly) => !pointInPolygon(lotCenter(ring), poly) || ring.slice(0, 4).filter((q) => !pointInPolygon(q, poly)).length >= 2;
+  const lotFloor = (z, fp) => { const g = lotRing(z, fp); return distM(g[0], g[1]) * distM(g[1], g[2]) * lotH(z, fp); };
+  // What a new outline (one ring, or several for a merged District) does to a zone: { error } or the numbers.
+  // Only the difference the outline makes counts, so transit built since still earns its own new round.
+  function reshapeInfo(z, rings) {
+    if (rings.some((g) => g.length < 3)) return { error: "An outline needs at least three corners." };
+    if (rings.some(crossesItself) && !outlinesOf(z).some(crossesItself)) return { error: "The outline crosses itself. Move a corner to untangle it." };
+    const parts = rings.length > 1 ? rings.map(roundPts) : null, polygon = parts ? joinOutlines(parts) : roundPts(rings[0]);
+    const t = nowT(), old = z.polygon, sure = waterReady(boxOf(polygon));
+    const an = analyzeArea(polygon, { joined: !!parts, water: sure ? null : (z.water || []).concat(waterOver(polygon)) });
+    const was = analyzeArea(old, { joined: !!z.parts, water: z.waterSure ? z.water || [] : null });
+    if (an.area < 5000) return { error: "That zone is too small. Outline at least a city block." };
+    if (an.waterArea > an.area * 0.95) return { error: "That outline is all water." };
+    if (!an.stations.length) return { error: "The outline has to reach within 800 m of a station." };
+    if (isDistrict(z) && an.heightCap && !was.heightCap) return { error: "A District can't reach this close to an airport." };
+    const fake = { id: "reshape", polygon, stationPts: an.stationPts, center: centroid(parts ? parts.flat() : polygon) };
+    touchCache.delete("reshape:protected");
+    const protectFrac = protectedFrac(fake, touching(fake, "protected"));
+    touchCache.delete("reshape:protected");
+    if (protectFrac > 0.8) return { error: "Almost all of that is protected. Leave at least a fifth of it to build on." };
+    // land added and given up, in m2
+    const a = ringBox(old), b = ringBox(polygon), x0 = Math.min(a[0], b[0]), y0 = Math.min(a[1], b[1]), x1 = Math.max(a[2], b[2]), y1 = Math.max(a[3], b[3]), N = 90;
+    const cell = (((x1 - x0) * 111320 * Math.cos(y0 * RAD)) / N) * (((y1 - y0) * 111320) / N);
+    let added = 0, removed = 0;
+    for (let i = 0; i < N; i++)
+      for (let j = 0; j < N; j++) {
+        const q = [x0 + ((i + 0.5) * (x1 - x0)) / N, y0 + ((j + 0.5) * (y1 - y0)) / N], o = pointInPolygon(q, old), n = pointInPolygon(q, polygon);
+        if (n && !o) added += cell;
+        else if (o && !n) removed += cell;
+      }
+    // buildings left outside, and how much of the built space stays
+    const stage = lotStages(z, t);
+    let all = 0, stay = 0, gone = 0, edited = 0;
+    const count = (fp, st) => {
+      if (st <= 0 || lotGone(z, fp)) return;
+      const f = lotFloor(z, fp) * st;
+      all += f;
+      if (!lotOutside(lotRing(z, fp), polygon)) return void (stay += f);
+      gone++;
+      if (lotEdit(z, fp)) edited++;
+    };
+    zoneFootprints(z).forEach((fp, i) => count(fp, stage(fp, i)));
+    standingLegacy(z, t).forEach((fp) => count(fp, 1));
+    const occ = (z.occR || 0) + (z.occJ || 0), built = zoneBuiltNow(z, t);
+    let stays = Math.min(built, Math.max(occ, built * (all > 0 ? stay / all : 1)));
+    const share = (x) => zoneShare(z.density, x.effArea, x.lines) * airFactor(x, z.density, z.maxHeight);
+    const openCap = round100((z.openCap || z.capacity) * (share(an) / Math.max(1e-12, share(was))));
+    let capacity = Math.max(TUNING.ZONE_MIN_CAPACITY, Math.ceil(occ / 100) * 100, round100(openCap * (1 - protectFrac)));
+    if (added > 1000) capacity = Math.max(capacity, Math.ceil(stays / 100) * 100 + 100); // new land always has room for someone
+    else if (built > 0 && zoneDone(z, t)) stays = capacity; // a finished zone that only gives land up stays finished
+    const dk = isDistrict(z) ? 2 : 1, cpp = costPerPerson(z.density, z.lines || 1);
+    const fee = added < 50 ? 0 : added * dk * (z.model === "build" ? TUNING.HK_DEMOLITION_PER_M2 : TUNING.REZONE_FEE_PER_M2);
+    const paid = z.model === "build" ? Math.max(0, capacity - z.capacity) * cpp : 0;
+    const refund = z.model === "build" ? Math.max(0, z.capacity - Math.max(capacity, built)) * cpp : 0;
+    return { polygon, parts, center: fake.center, an, was, sure, added, removed, gone, edited, stays, openCap, protectFrac, capacity, fee, cost: fee + paid, refund };
+  }
+  function reshapeZone(zid, rings) {
+    const L = state.ledger, z = L && activeZone(L, zid);
+    if (!z || !state.ready) return { ok: false };
+    const info = reshapeInfo(z, rings), t = nowT();
+    if (info.error) return notify(info.error, "error"), { ok: false, error: info.error };
+    if (safe(() => api.gameState.getBudget(), Infinity) < info.cost) {
+      notify("Not enough money for the new outline (" + money(info.cost) + " needed).", "error");
+      return { ok: false };
+    }
+    const { an, was, polygon } = info, oldPoly = z.polygon, oldCap = z.capacity, built = zoneBuiltNow(z, t), done = built > 0 && zoneDone(z, t);
+    // every building as it is now, so none of them jumps when the plan changes
+    const towers = zoneFootprints(z), stage = lotStages(z, t), now = new Map();
+    towers.forEach((fp, i) => now.set(editKey(fp), { s: stage(fp, i), waiting: waveWaiting(z, fp, t) }));
+    stampEdits(z);
+    const snapshot = JSON.parse(JSON.stringify(z)), older = snapshot.preshape && snapshot.preshape.snapshot;
+    if (older) (delete older.towers), delete older.streets; // laid out again if a save that old is ever loaded
+    const legacy = standingLegacy(z, t);
+    if (!resizeZone(z, info.capacity, t, "change the outline", info.stays)) return { ok: false };
+    if (info.fee > 0) safe(() => api.actions.subtractMoney(Math.round(info.fee)));
+    z.spent = (z.spent || 0) + info.fee;
+    const seen = z.seen || { stops: (z.stationIds || [z.stationId]).length, lines: z.lines || 1 };
+    const demand = safe(() => api.gameState.getDemandData(), null);
+    Object.assign(z, {
+      polygon,
+      parts: info.parts || undefined,
+      center: info.center,
+      areaM2: an.area,
+      effArea: Math.max(1, (z.effArea || was.effArea) + an.effArea - was.effArea),
+      lines: Math.max(1, (z.lines || 1) + an.lines - was.lines),
+      seen: { stops: Math.max(1, seen.stops + an.stationIds.length - was.stationIds.length), lines: Math.max(1, seen.lines + an.lines - was.lines) },
+      stationIds: an.stationIds,
+      stationPts: an.stationPts,
+      stationId: an.stationIds.includes(z.stationId) ? z.stationId : an.stationIds[0],
+      heightCap: an.heightCap || null,
+      airports: an.airports || [],
+      airHist: an.airHist || [],
+      airW: an.airW || 0,
+      water: an.water,
+      waterSure: info.sure,
+      protectFrac: info.protectFrac,
+      openCap: info.protectFrac > 0 ? info.openCap : null,
+      prewave: undefined, // kept in the snapshot
+      preshape: { t, snapshot },
+    });
+    if (demand) z.pointIds = [...demand.points.values()].filter((p) => !isModPoint(p.id) && pointInPolygon(p.location, polygon)).map((p) => p.id);
+    cityChanged();
+    const top = towers.find((fp) => fp.lm);
+    const stands = (fp) => {
+      if (!lotOutside(lotRing(z, fp), polygon)) return true;
+      if (z.edits) delete z.edits[editKey(fp)];
+      return false;
+    };
+    if (z.legacy) z.legacy = legacy.filter(stands);
+    z.wave = undefined;
+    if (!(built > 0)) z.towers = null, zoneFootprints(z); // nothing built yet: lay it out afresh
+    else {
+      z.towers = towers.filter(stands);
+      z.streets = cutLines(z.streets || [], (q) => !pointInPolygon(q, polygon));
+      reflowZone(z, zoneUserStreets(z), (q) => pointInPolygon(q, polygon) && !pointInPolygon(q, oldPoly), null, top);
+      if (z.towers.some((fp) => now.has(editKey(fp)))) {
+        // what stands stays; what was under way or planned, and the new lots, go up as the zone fills
+        const pend = z.towers.filter((fp) => { const n = now.get(editKey(fp)); return !n || n.waiting || n.s < 1; });
+        for (const fp of z.towers) if (!pend.includes(fp)) leaveWave(fp);
+        pend.forEach((fp, i) => {
+          const n = now.get(editKey(fp));
+          if (!n || !n.waiting || fp.h0 === 0) {
+            (fp.h0 = 0), (fp.h1 = fp.height);
+            if (n && n.s > 0) fp.s0 = Math.round(n.s * 1000) / 1000;
+            else delete fp.s0;
+          }
+          fp.wi = i;
+        });
+        if (pend.length || zoneBuiltNow(z, t) < z.capacity) z.wave = { from: zoneBuiltNow(z, t), n: pend.length, t, grow: 1 };
+      }
+    }
+    if (done && z.model !== "build" && info.added > 1000) z.planT = t; // finished before: the new land needs its own permits
+    fillZoneGaps(z);
+    weightCache.delete(z.id);
+    roundCache.delete(z.id);
+    mergeCache.clear();
+    covered.delete(z.id);
+    scheduleScan(300);
+    saveLedger();
+    emit();
+    refreshMap(true);
+    notify(z.name + ": outline saved" + (info.cost > 0 ? " for " + money(info.cost) : "") + ". Room for " + fmt(z.capacity) + " people" + (z.capacity !== oldCap ? ", " + (z.capacity > oldCap ? "up" : "down") + " from " + fmt(oldCap) : "") + "." + (info.refund > 0 ? " " + money(info.refund) + " back." : ""), "success");
+    return { ok: true, zone: z, info };
+  }
+
   function stopZone(zid) {
     const L = state.ledger;
     const z = L && L.zones[zid];
     if (!z) return;
     // Stop further development; people who already moved in stay.
     const t = nowT();
-    if (z.wave) for (const fp of z.towers || []) if (waveWaiting(z, fp, t)) leaveWave(fp);
+    if (z.wave) {
+      z.towers = (z.towers || []).filter((fp) => !(fp.h0 === 0 && waveWaiting(z, fp, t))); // never started on added land
+      for (const fp of z.towers) if (waveWaiting(z, fp, t)) leaveWave(fp);
+    }
     z.capacity = Math.max(100, Math.round(Math.max(z.occR + z.occJ, zoneBuiltNow(z, t))));
     if (z.model === "build") {
       z.buildFrom = z.capacity;
@@ -5545,21 +5837,76 @@
     }
     const map = getMap();
     if (map) {
-      const drawing = state.draw.phase === "pickDelete" || state.draw.phase === "pickBuilding" || state.draw.phase === "station" || state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect";
+      const drawing = state.draw.phase === "pickDelete" || state.draw.phase === "pickBuilding" || state.draw.phase === "pickShape" || state.draw.phase === "station" || state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect";
       safe(() => (map.getCanvas().style.cursor = drawing ? "crosshair" : ""));
-      safe(() => (drawing ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable()));
+      safe(() => (drawing || state.draw.phase === "reshape" ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable()));
     }
   }
   function startDrawing() {
     if (!state.ready) return notify("Load a game first.");
+    setDraw({ phase: "shape", station: null, verts: [], hover: null, proposal: null, rings: stationRings() });
+  }
+  function stationRings() {
     const rings = [];
     for (const st of zoneStationsAll())
       [400, 800, 1200].forEach((r) => rings.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [circleRing(st.coords, r, 48)] }, properties: { kind: "r" + r } }));
-    setDraw({ phase: "shape", station: null, verts: [], hover: null, proposal: null, rings });
+    return rings;
+  }
+  // ---- editing a zone's outline on the map: d.shape has its rings, d.grab the corner being dragged
+  function startPickShape() {
+    if (!state.ready || !state.ledger) return notify("Load a game first.");
+    setDraw({ phase: "pickShape", zoneId: null, hover: null, verts: [], proposal: null, rings: null });
+  }
+  function startReshape(zid) {
+    const z = state.ledger && activeZone(state.ledger, zid);
+    if (!state.ready || !z) return;
+    const open = (g) => (g.length > 3 && distM(g[0], g[g.length - 1]) < 0.05 ? g.slice(0, -1) : g).map((q) => q.slice());
+    if (state.draw.phase !== "pickShape") flyTo(z.center);
+    setDraw({ phase: "reshape", zoneId: z.id, shape: outlinesOf(z).map(open), grab: null, info: null, past: [], hover: null, verts: [], proposal: null, rings: stationRings() });
+  }
+  const midOf = (g, i) => { const a = g[i], b = g[(i + 1) % g.length]; return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; };
+  // The corner under the pointer, or the middle of a side ({ mid }), which becomes a corner when dragged
+  function handleAt(pt) {
+    const map = getMap(), d = state.draw;
+    if (!map || !pt || !d.shape) return null;
+    let best = null, bd = 14;
+    const look = (q, h, reach) => { const p = safe(() => map.project(q), null), m = p ? Math.hypot(p.x - pt.x, p.y - pt.y) : Infinity; if (m < reach && m < bd) (bd = m), (best = h); };
+    d.shape.forEach((g, r) => g.forEach((q, i) => look(q, { r, i }, 14)));
+    if (!best) d.shape.forEach((g, r) => g.forEach((q, i) => look(midOf(g, i), { r, i, mid: true }, 11)));
+    return best;
+  }
+  const copyShape = (sh) => sh.map((g) => g.map((q) => q.slice()));
+  function setShape(shape, past) {
+    const z = activeZone(state.ledger, state.draw.zoneId);
+    setDraw({ shape, past, grab: null, info: past.length && z ? safe(() => reshapeInfo(z, shape), { error: "That outline can't be measured." }) : null });
+  }
+  function startGrab(e) {
+    const d = state.draw;
+    if (d.phase !== "reshape" || !e || !e.point || (e.originalEvent && e.originalEvent.button)) return;
+    const at = handleAt(e.point);
+    if (!at) return; // the map moves as usual
+    if (e.preventDefault) e.preventDefault();
+    const before = copyShape(d.shape), g = d.shape[at.r];
+    if (at.mid) g.splice(at.i + 1, 0, midOf(g, at.i));
+    d.grab = { r: at.r, i: at.mid ? at.i + 1 : at.i, before, moved: false };
+    const up = () => (window.removeEventListener("mouseup", up), safe(endGrab));
+    window.addEventListener("mouseup", up);
+  }
+  function endGrab() {
+    const d = state.draw, b = d.grab;
+    if (!b || d.phase !== "reshape") return;
+    if (b.moved) return setShape(d.shape, (d.past || []).concat([b.before]));
+    d.grab = null;
+    d.shape = b.before;
+    refreshDrawLayer();
+  }
+  function saveShape() {
+    const d = state.draw;
+    if (d.phase === "reshape" && reshapeZone(d.zoneId, d.shape).ok) cancelDrawing();
   }
   function cancelDrawing() {
     const wasStreets = state.draw.phase === "streets" || state.draw.phase === "protect";
-    setDraw({ phase: "idle", station: null, verts: [], hover: null, proposal: null, rings: null, zoneId: null, lines: null, erase: false, hoverLine: -1, sel: null, moving: false, ghost: null });
+    setDraw({ phase: "idle", station: null, verts: [], hover: null, proposal: null, rings: null, zoneId: null, lines: null, erase: false, boxOn: false, box: null, blocks: null, past: null, hoverLine: -1, sel: null, moving: false, ghost: null, shape: null, grab: null, info: null });
     if (wasStreets) refreshMap(true);
   }
   // Drawing streets and protected areas: anywhere on the map, with or without a zone there yet.
@@ -5570,7 +5917,7 @@
     if (z) flyTo(z.center);
     const name = phase === "streets" ? "userStreets" : "protected";
     if (phase === "streets") loadRoads(); // for closing the city's own
-    setDraw({ phase, erase: false, hoverLine: -1, hoverRoad: null, closed: cityList("closedRoads").slice(), grid: phase === "streets" ? liveZones(state.ledger).flatMap(gridOf) : null, zoneId: z ? z.id : null, lines: cityList(name).map((x) => x.pts.map((q) => q.slice())), verts: [], hover: null, proposal: null, rings: null });
+    setDraw({ phase, erase: false, boxOn: false, box: null, blocks: null, past: null, hoverLine: -1, hoverRoad: null, closed: cityList("closedRoads").slice(), grid: phase === "streets" ? liveZones(state.ledger).flatMap(gridOf) : null, zoneId: z ? z.id : null, lines: cityList(name).map((x) => x.pts.map((q) => q.slice())), verts: [], hover: null, proposal: null, rings: null });
     refreshMap(true);
   }
   const startStreets = (zid) => startCityTool("streets", zid);
@@ -5601,7 +5948,9 @@
   // are trimmed to its edge (or go, if too little is left), and freed land is built on. Everything else,
   // edited buildings included, stays exactly as it is. Returns the edited buildings that had to go.
   // roadsWere: { shut, opened } are the city streets just closed and reopened, as road pieces.
-  function reflowZone(z, was, freed, roadsWere) {
+  // freed: rings of land that can be built on again, or a test for it. top: the signature tower, if it just went.
+  function reflowZone(z, was, freed, roadsWere, sig) {
+    const isFreed = typeof freed === "function" ? freed : freed && freed.length ? (q) => inAnyRing(q, freed) : null;
     if (!z.towers || layoutStale(z)) return (z.towers = null), zoneFootprints(z), [];
     if ((z.layout || 0) < LAYOUT_VERSION) fillZone(z);
     const now = zoneUserStreets(z), id = (l) => JSON.stringify(l);
@@ -5618,11 +5967,11 @@
       const along = (roadsWere && roadsWere.back && roadsWere.back.includes(l) ? [] : added).filter(([a, b]) => Math.abs(Math.sin(Math.atan2((b[1] - a[1]) * 111320, (b[0] - a[0]) * kx) - an)) < 0.5);
       kept.push(...(along.length ? cutLines([l], nearLines(along, 25)) : [l]));
     }
-    if (freed && freed.length) kept.push(...cutLines(planStreets(z, z.polygon, roadSegmentsFor(z.polygon), kx, 111320), (q) => !inAnyRing(q, freed)));
+    if (isFreed) kept.push(...cutLines(planStreets(z, z.polygon, roadSegmentsFor(z.polygon), kx, 111320), (q) => !isFreed(q)));
     z.streets = clipLines(z, kept.concat(now));
     const line = nearLines(added.concat(gone), 60);
-    const near = (q) => line(q) || !!(freed && inAnyRing(q, freed));
-    const top = z.towers.find((t) => t.lm);
+    const near = (q) => line(q) || !!(isFreed && isFreed(q));
+    const top = sig || z.towers.find((t) => t.lm);
     const lost = fillZone(z, { near, cut: added, widen: gone.length > 0 });
     if (!lost) return (z.towers = null), zoneFootprints(z), [];
     // the signature tower stood in the way: the tallest tower wide enough takes over
@@ -5776,12 +6125,17 @@
       setDraw({ zoneId: id });
       return refreshDrawLayer();
     }
-    if (d.phase === "idle" || d.phase === "confirm" || !e || !e.lngLat) return;
+    if (d.phase === "pickShape" && e && e.lngLat) {
+      const id = pickAt([e.lngLat.lng, e.lngLat.lat], true);
+      return id ? startReshape(id) : notify("Click inside a zone.");
+    }
+    if (d.phase === "idle" || d.phase === "confirm" || d.phase === "reshape" || !e || !e.lngLat) return;
     const loc = [e.lngLat.lng, e.lngLat.lat];
     if (d.phase === "streets" && d.erase) {
+      if (d.boxT && Date.now() - d.boxT < 250) return; // the end of a box
       const i = lineAt(d.lines, loc, e.point);
       if (i < 0) return toggleCityBlock(loc, e.point);
-      setDraw({ lines: d.lines.filter((_, j) => j !== i), hover: null });
+      setDraw({ lines: d.lines.filter((_, j) => j !== i), hover: null, past: erasePast() });
       return refreshDrawLayer();
     }
     if (d.phase === "streets" || d.phase === "protect") {
@@ -5803,10 +6157,10 @@
     const map = getMap(), q = map && px && map.unproject && safe(() => map.unproject([px.x + 12, px.y]), null);
     return q ? Math.max(3, Math.abs(q.lng - loc[0]) * 111320 * Math.cos(loc[1] * RAD)) : 15;
   }
-  // Erasing: the city's street at loc, if a zone reaches it. One already closed is reopened by a click.
+  // Erasing: the city's street at loc. One already closed is reopened by a click.
   function cityBlockHere(loc, px) {
     const b = cityBlockAt(loc, clickReach(loc, px));
-    return b && liveZones(state.ledger).some((z) => outlinesOf(z).some((o) => lineTouches(b.pts, o))) ? b : null;
+    return b;
   }
   // The streets the mod laid out in zones (not the player's), except those removed in this edit
   function gridStreets() {
@@ -5823,18 +6177,84 @@
     const g = lineAt(grid, loc, px), b = cityBlockHere(loc, px);
     return g >= 0 && (!b || offLine(loc, grid[g]) <= offLine(loc, b.pts)) ? { g, b: null } : { g: -1, b };
   }
+  // Undo while erasing: what was there before each click or box
+  const erasePast = () => (state.draw.past || []).concat([{ lines: state.draw.lines, closed: state.draw.closed }]);
+  // Erasing with a box: drag over the map and every street with at least half its length inside goes.
+  function startBox(e) {
+    const d = state.draw;
+    if (d.phase !== "streets" || !d.erase || !d.boxOn || !e || !e.point || (e.originalEvent && e.originalEvent.button)) return;
+    if (e.preventDefault) e.preventDefault(); // the map stays put
+    d.box = { a: e.point, b: e.point, ring: null, hits: null };
+    const up = () => (window.removeEventListener("mouseup", up), safe(endBox));
+    window.addEventListener("mouseup", up);
+  }
+  const BOX_MAX = 1000; // streets one box can take (the message in endBox says so too)
+  function moveBox(point) {
+    const map = getMap(), d = state.draw, { a } = d.box;
+    d.box.b = point;
+    if (Math.hypot(point.x - a.x, point.y - a.y) < 5) return void (d.box.ring = d.box.hits = null);
+    const ring = [[a.x, a.y], [point.x, a.y], [point.x, point.y], [a.x, point.y]].map((q) => safe(() => map.unproject(q), null));
+    if (ring.some((q) => !q)) return;
+    d.box.ring = ring.map((q) => [q.lng, q.lat]);
+    const [x0, y0, x1, y1] = ringBox(d.box.ring);
+    const inside = (l) => {
+      const b = ringBox(l);
+      if (b[2] < x0 || b[0] > x1 || b[3] < y0 || b[1] > y1) return false;
+      let all = 0, hit = 0;
+      for (const [p, q] of segsOf([l])) {
+        const m = distM(p, q), n = Math.max(1, Math.ceil(m / 5));
+        for (let k = 0; k < n; k++) if (pointInPolygon([p[0] + ((q[0] - p[0]) * (k + 0.5)) / n, p[1] + ((q[1] - p[1]) * (k + 0.5)) / n], d.box.ring)) hit += m / n;
+        all += m;
+      }
+      return all > 0 && hit >= all / 2;
+    };
+    if (!d.blocks) d.blocks = new Map();
+    const near = blocksNear([x0, y0, x1, y1], d.blocks, BOX_MAX * 3);
+    if (!near) return void (d.box.hits = { lines: [], grid: [], blocks: [], many: true });
+    const shut = new Set();
+    for (const c of d.closed || []) for (const [p, q] of segsOf([c.pts])) shut.add(roadKey(p, q));
+    d.box.hits = {
+      lines: d.lines.filter(inside),
+      grid: gridStreets().filter(inside),
+      blocks: near.filter((b) => inside(b.pts) && !segsOf([b.pts]).some(([p, q]) => shut.has(roadKey(p, q)))),
+    };
+  }
+  function endBox() {
+    const d = state.draw, box = d.box;
+    if (!box) return;
+    d.box = null;
+    if (!box.ring) return refreshDrawLayer(); // no drag: the click that follows takes one street
+    d.boxT = Date.now();
+    const { lines, grid, blocks } = box.hits || { lines: [], grid: [], blocks: [] };
+    if ((box.hits && box.hits.many) || lines.length + grid.length + blocks.length > BOX_MAX) {
+      refreshDrawLayer();
+      return notify("That box covers too many streets (1,000 at most). Drag a smaller one.");
+    }
+    if (!(lines.length + grid.length + blocks.length)) {
+      refreshDrawLayer();
+      return notify("No streets in that box. A street counts when at least half of it is inside.");
+    }
+    setDraw({
+      lines: d.lines.filter((l) => !lines.includes(l)),
+      closed: (d.closed || []).concat(grid.map((l) => ({ pts: l, w: 6, gen: 1 })), blocks),
+      hoverLine: -1,
+      hoverRoad: null,
+      past: erasePast(),
+    });
+    refreshMap(true);
+  }
   function toggleCityBlock(loc, px) {
     const d = state.draw, grid = gridStreets(), { g, b } = streetHere(grid, loc, px), off = (d.closed || []).filter((c) => c.gen), oi = g < 0 ? lineAt(off.map((c) => c.pts), loc, px) : -1, o = oi >= 0 && (!b || offLine(loc, off[oi].pts) <= offLine(loc, b.pts)) ? oi : -1;
     if (g >= 0 || o >= 0) {
-      setDraw({ closed: g >= 0 ? (d.closed || []).concat([{ pts: grid[g], w: 6, gen: 1 }]) : d.closed.filter((c) => c !== off[o]) });
+      setDraw({ closed: g >= 0 ? (d.closed || []).concat([{ pts: grid[g], w: 6, gen: 1 }]) : d.closed.filter((c) => c !== off[o]), past: erasePast() });
       return refreshDrawLayer();
     }
-    if (!b) return notify(roads.index ? "Click one of your streets, or a city street in a TOD zone." : "Click one of your streets to erase it. The city's streets could not be read.");
+    if (!b) return notify(roads.index ? "Click a street to remove it." : "Click one of your streets to erase it. The city's streets could not be read.");
     const keys = new Set();
     for (let i = 1; i < b.pts.length; i++) keys.add(roadKey(b.pts[i - 1], b.pts[i]));
     const isIt = (c) => c.pts.some((q, i) => i && keys.has(roadKey(c.pts[i - 1], q)));
     const closed = d.closed || [];
-    setDraw({ closed: closed.some(isIt) ? closed.filter((c) => !isIt(c)) : closed.concat([b]) });
+    setDraw({ closed: closed.some(isIt) ? closed.filter((c) => !isIt(c)) : closed.concat([{ pts: b.pts, w: b.w }]), past: erasePast() });
     refreshMap(true);
     refreshDrawLayer();
   }
@@ -5851,7 +6271,16 @@
   }
   function undoPoint() {
     const d = state.draw;
-    if (d.erase) return;
+    if (d.phase === "reshape") {
+      const past = d.past || [];
+      return past.length && !d.grab ? setShape(past[past.length - 1], past.slice(0, -1)) : undefined;
+    }
+    if (d.erase) {
+      const past = d.past || [];
+      if (!past.length) return;
+      setDraw(Object.assign({}, past[past.length - 1], { past: past.slice(0, -1), hoverLine: -1, hoverRoad: null }));
+      return refreshMap(true);
+    }
     if (d.phase === "shape" && d.verts.length) setDraw({ verts: d.verts.slice(0, -1) });
     if (d.phase === "streets" || d.phase === "protect") {
       if (d.verts.length) setDraw({ verts: d.verts.slice(0, -1) });
@@ -5859,6 +6288,15 @@
     }
   }
   function onMapContextMenu(e) {
+    if (state.draw.phase === "reshape") {
+      const d = state.draw, at = e && handleAt(e.point);
+      if (!at || at.mid || d.grab) return;
+      if (e.preventDefault) e.preventDefault();
+      if (d.shape[at.r].length <= 3) return notify("An outline needs at least three corners.");
+      const shape = copyShape(d.shape);
+      shape[at.r].splice(at.i, 1);
+      return setShape(shape, (d.past || []).concat([copyShape(d.shape)]));
+    }
     if (state.draw.phase !== "shape" && state.draw.phase !== "streets" && state.draw.phase !== "protect") return;
     if (e && e.preventDefault) e.preventDefault();
     if (e && e.originalEvent && e.originalEvent.preventDefault) e.originalEvent.preventDefault();
@@ -5881,9 +6319,24 @@
       if (k !== state.draw.hover) ((state.draw.hover = k), refreshDrawLayer());
       return;
     }
-    if (state.draw.phase === "pickDelete" && e && e.lngLat) {
-      const id = pickAt([e.lngLat.lng, e.lngLat.lat]);
+    if (state.draw.phase === "reshape") {
+      const d = state.draw;
+      if (d.grab && e && e.lngLat) {
+        d.shape[d.grab.r][d.grab.i] = [e.lngLat.lng, e.lngLat.lat];
+        d.grab.moved = true;
+        return refreshDrawLayer();
+      }
+      const at = e && handleAt(e.point), map = getMap();
+      safe(() => (map.getCanvas().style.cursor = at ? "pointer" : ""));
+      return;
+    }
+    if ((state.draw.phase === "pickDelete" || state.draw.phase === "pickShape") && e && e.lngLat) {
+      const id = pickAt([e.lngLat.lng, e.lngLat.lat], state.draw.phase === "pickShape");
       if (id !== state.draw.hover) ((state.draw.hover = id), refreshDrawLayer());
+      return;
+    }
+    if (state.draw.box) {
+      if (e && e.point) (moveBox(e.point), refreshDrawLayer());
       return;
     }
     if (state.draw.phase === "streets" && state.draw.erase && e && e.lngLat) {
@@ -5903,6 +6356,7 @@
   }
   const isDark = () => safe(() => api.ui.getResolvedTheme(), "dark") === "dark";
   const landColor = () => mapColors().background || (isDark() ? "#02040a" : "#f2f2f2");
+  const closedColor = () => ["to-color", ["coalesce", ["get", "c"], landColor()]];
   const mapColors = () => safe(() => api.gameState.getMapColors(isDark()), null) || {};
 
   function sitesData() {
@@ -5951,18 +6405,243 @@
     return { type: "FeatureCollection", features };
   }
   // Closed city streets, painted in the land's colour. Ends stop short of the streets still open there.
+  // The game shades some ground (shops, offices, parks), so plain land colour would leave a dark strip there.
+  // The shade can only be read while it is on screen; what was read is kept until the palette changes.
+  // A few hundred spots are read at a time, so a big box does not hold up the game.
+  const GROUND_BATCH = 400;
+  const ground = { key: "", at: new Map(), missing: false, left: GROUND_BATCH, more: false, timer: null };
+  function groundAt(q) {
+    const id = q[0].toFixed(5) + "," + q[1].toFixed(5);
+    if (ground.at.has(id)) return ground.at.get(id);
+    ground.missing = true;
+    if (ground.left <= 0) return (ground.more = true), null;
+    const map = getMap(), px = ground.layers.length ? safe(() => map.project(q), null) : null, cv = px && safe(() => map.getCanvas(), null);
+    if (!cv || px.x < 0 || px.y < 0 || px.x > cv.clientWidth || px.y > cv.clientHeight) return null;
+    ground.left--;
+    const f = (safe(() => map.queryRenderedFeatures([px.x, px.y], { layers: ground.layers }), null) || [])[0];
+    const kind = f && f.layer && f.layer.type, pt = f && f.layer && f.layer.paint, col = pt && pt[kind + "-color"], o = pt && pt[kind + "-opacity"];
+    const g = col ? { c: kind === "fill-extrusion" ? litColor(col) : String(col), o: typeof o === "number" ? o : 1 } : null;
+    ground.at.set(id, g);
+    return g;
+  }
+  // The map lights this ground like the top of a building, so it looks brighter than its palette colour
+  function litColor(col) {
+    let c = null;
+    if (typeof col === "object" && typeof col.r === "number") c = [col.r, col.g, col.b].map((v) => v / (col.a || 1));
+    else {
+      const t = String(col), hex = /^#([0-9a-f]{6})/i.exec(t), rgb = /^rgba?\(([^)]+)\)/i.exec(t);
+      if (hex) c = [0, 2, 4].map((i) => parseInt(hex[1].substr(i, 2), 16) / 255);
+      else if (rgb) c = rgb[1].split(/[,\s/]+/).slice(0, 3).map((v) => parseFloat(v) / 255);
+    }
+    if (!c || c.some((v) => !(v >= 0))) return String(col);
+    const light = safe(() => getMap().getLight(), null) || {}, k = typeof light.intensity === "number" ? light.intensity : 0.5, pos = Array.isArray(light.position) ? light.position : [1.15, 210, 30];
+    const lm = /^rgba?\(([^)]+)\)/i.exec(String(light.color || "")), lc = lm ? lm[1].split(/[,\s/]+/).slice(0, 3).map((v) => parseFloat(v) / 255) : [1, 1, 1];
+    const lum = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722, up = clamp(pos[0] * Math.cos(pos[2] * RAD), 0, 1);
+    const dir = 1 - k + (Math.max(1 - lum + k, 1) - (1 - k)) * up;
+    return "rgb(" + c.map((v, i) => Math.round(255 * clamp((v + 0.03) * dir * lc[i], 0.3 * (1 - lc[i]), 1))).join(",") + ")";
+  }
+  function groundAlong(pts, w) {
+    const map = getMap(), out = [];
+    if (!map || !map.queryRenderedFeatures || !map.getStyle) return out;
+    const key = landColor() + isDark() + JSON.stringify(mapColors());
+    if (key !== ground.key) (ground.key = key), ground.at.clear();
+    ground.layers = ((safe(() => map.getStyle(), null) || {}).layers || []).filter((l) => /^fill/.test(l.type) && /^(commercial|parks|airports)$/.test(l["source-layer"] || "")).map((l) => l.id);
+    if (safe(() => map.getZoom(), 0) < 13 || !safe(() => map.isSourceLoaded("general-tiles"), false)) return (ground.missing = true), keptGround(pts, w, out, true);
+    return keptGround(pts, w, out, false);
+  }
+  function keptGround(pts, w, out, only) {
+    const kx = 111320 * Math.cos(pts[0][1] * RAD), look = only ? (q) => ground.at.get(q[0].toFixed(5) + "," + q[1].toFixed(5)) || null : groundAt;
+    let run = null;
+    for (const [a, b] of segsOf([pts])) {
+      const dx = (b[0] - a[0]) * kx, dy = (b[1] - a[1]) * 111320, len = Math.hypot(dx, dy) || 1, n = Math.max(1, Math.ceil(len / 15)), off = w / 2 + 1.5;
+      const at = (t, side) => [a[0] + (b[0] - a[0]) * t - (side * off * dy) / len / kx, a[1] + (b[1] - a[1]) * t + (side * off * dx) / len / 111320];
+      for (let k = 0; k < n; k++) {
+        const t = (k + 0.5) / n, l = look(at(t, 1)), r = look(at(t, -1));
+        const g = l && r && l.c === r.c && l.o === r.o ? l : look(at(t, 0)) || l || r; // the same on both sides, else what is under it, else the shaded side
+        if (run && g && run.c === g.c && run.o === g.o) run.pts.push(at((k + 1) / n, 0));
+        else if (g) out.push((run = { c: g.c, o: g.o, pts: [at(k / n, 0), at((k + 1) / n, 0)] }));
+        else run = null;
+      }
+    }
+    return out;
+  }
+  // After the map has moved: read the ground that wasn't on screen before
+  function readGround() {
+    const map = getMap(), src = ground.missing && map && safe(() => map.getSource(SRC.closed), null);
+    if (!src) return;
+    ground.missing = false;
+    src.setData(SOURCE_DATA[SRC.closed]());
+    // @dev-start
+    const kinds = [...new Set([...ground.at.values()].map((g) => (g ? g.c + " at " + g.o : "plain land")))];
+    if (kinds.join() !== ground.told) (ground.told = kinds.join()), console.log(TAG + " ground under removed streets: " + kinds.join(", ") + "; land " + landColor());
+    // @dev-end
+  }
+  // Names of removed streets: the game puts one on each piece of its road data, so the pieces that are at
+  // least half gone are left out of its label layer.
+  const names = { base: null, ours: "" };
+  function goneNames() {
+    const L = state.ledger, list = !L || !roads.index ? [] : state.draw.phase === "streets" ? state.draw.closed || [] : L.closedRoads || [];
+    const shut = new Set(), near = new Set();
+    for (const c of list) if (!c.gen) for (const [a, b] of segsOf([c.pts])) {
+      const k = roadKey(a, b);
+      shut.add(k);
+      for (const sg of roadsAt(a)) if (roadKey(sg[0], sg[1]) === k && sg[3] && sg[3].name) near.add(sg[3]);
+    }
+    return [...near].filter(({ line }) => {
+      let all = 0, gone = 0;
+      for (const [a, b] of segsOf([line])) {
+        const m = distM(a, b);
+        all += m;
+        if (shut.has(roadKey(a, b))) gone += m;
+      }
+      return gone >= all / 2;
+    });
+  }
+  function hideNames() {
+    const map = getMap();
+    if (!map || !map.getFilter || !map.setFilter || !map.getLayer("road-labels")) return;
+    const now = safe(() => map.getFilter("road-labels"), null) || null;
+    if (JSON.stringify(now) !== names.ours) names.base = now; // the game set its own again
+    const gone = goneNames();
+    if (!gone.length && JSON.stringify(now) !== names.ours) return;
+    const only = gone.map(({ name, line }) => {
+      const [x0, y0, x1, y1] = ringBox(line), dy = 6 / 111320, dx = dy / Math.cos(y0 * RAD);
+      const box = [[x0 - dx, y0 - dy], [x1 + dx, y0 - dy], [x1 + dx, y1 + dy], [x0 - dx, y1 + dy], [x0 - dx, y0 - dy]];
+      return ["all", ["==", ["get", "name"], name], ["within", { type: "Polygon", coordinates: [box] }]];
+    });
+    const next = !gone.length ? names.base : ["all"].concat(names.base ? [names.base] : [], [["!", ["any"].concat(only)]]);
+    if (JSON.stringify(next) === JSON.stringify(now)) return;
+    names.ours = gone.length ? JSON.stringify(next) : "";
+    safe(() => map.setFilter("road-labels", next), null);
+  }
+  const halfOf = (sg) => (sg[3] && sg[3].half) || ROAD_HALF_M.minor;
+  // The game keeps its roads, tracks and stations in one stack that nothing can go between, so what the mod
+  // draws over the roads would cover tracks too. It is cut wherever the game draws a track bed.
+  const beds = { from: [], list: [], key: "" };
+  // The game's own deck.gl layers: their data is only readable there, not on the map's copies
+  function deckLayers() {
+    const map = getMap(), all = map && map.__deck && map.__deck.props && map.__deck.props.layers;
+    return Array.isArray(all) ? all.flat(Infinity).filter(Boolean) : [];
+  }
+  const BED_LAYERS = ["tracks-base-under", "platform-polygons-cover-top"];
+  function trackBeds() {
+    const found = safe(deckLayers, []).filter((l) => BED_LAYERS.includes(l.id) && l.props.visible !== false);
+    const from = found.map((l) => l.props.data);
+    if (from.length === beds.from.length && from.every((d, i) => d === beds.from[i])) return beds.list;
+    beds.from = from;
+    beds.list = [];
+    let sum = 0;
+    const add = (b) => { beds.list.push(b); b.box.forEach((v, i) => { sum += v * (i + 1); }); };
+    found.forEach((l, i) => {
+      const edge = /platform/.test(l.id) ? 0.5 : 0; // half the outline round a platform
+      for (const f of (from[i] && from[i].features) || (Array.isArray(from[i]) ? from[i] : [])) {
+        const g = f.geometry, pr = f.properties || {};
+        if (!g || pr.opacity < 0.5) continue;
+        const lines = g.type === "LineString" ? [g.coordinates] : g.type === "MultiLineString" ? g.coordinates : [];
+        for (const line of lines) if (line.length > 1) add({ line, half: (pr.width || 4) / 2, box: ringBox(line) });
+        for (const p of g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : []) if (p[0]) add({ ring: p[0], half: edge, box: ringBox(p[0]) });
+      }
+    });
+    beds.key = beds.list.length + ":" + sum;
+    return beds.list;
+  }
+  // New or removed tracks change where the paint is cut
+  let bedsDrawn = "", bedsT = null;
+  function watchBeds() {
+    if (bedsT) return;
+    bedsT = setTimeout(guard("tracks", () => {
+      bedsT = null;
+      if (!cityList("closedRoads").length) return;
+      trackBeds();
+      if (beds.key === bedsDrawn) return;
+      bedsDrawn = beds.key;
+      redrawStreets();
+    }), 1000);
+  }
+  function redrawStreets() {
+    const map = getMap();
+    for (const key of [SRC.closed, SRC.streets]) { const s = map && map.getSource(key); if (s && s.setData) s.setData(SOURCE_DATA[key]()); }
+  }
+  // The parts of a line more than m metres from every track bed
+  function offTracks(pts, m) {
+    const [x0, y0, x1, y1] = ringBox(pts), kx = 111320 * Math.cos(y0 * RAD);
+    const near = safe(trackBeds, []).filter((b) => { const dy = (b.half + m) / 111320, dx = (b.half + m) / kx; return b.box[0] - dx < x1 && b.box[2] + dx > x0 && b.box[1] - dy < y1 && b.box[3] + dy > y0; });
+    if (!near.length) return [pts];
+    const on = (q) => near.some((b) => {
+      const l = b.line || b.ring;
+      if (b.ring && pointInPolygon(q, b.ring)) return true;
+      if (!(b.half + m)) return false;
+      for (let i = 1; i < l.length; i++) if (segDistance(q, l[i - 1], l[i], kx, 111320).d < b.half + m) return true;
+      return false;
+    });
+    const out = [];
+    let run = null, prev = pts[0], was = on(prev);
+    if (!was) out.push((run = [prev]));
+    for (const [a, b] of segsOf([pts])) {
+      const n = Math.max(1, Math.ceil(distM(a, b) / 2)), at = (t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+      for (let k = 1; k <= n; k++) {
+        const now = on(at(k / n));
+        if (now !== was) {
+          let lo = (k - 1) / n, hi = k / n; // where it changes, to a few cm
+          for (let i = 0; i < 6; i++) { const mid = (lo + hi) / 2; if (on(at(mid)) === was) lo = mid; else hi = mid; }
+          if (now) run.push(at(lo));
+          else out.push((run = [at(hi)]));
+          was = now;
+        }
+      }
+      if (!was) run.push(b);
+    }
+    return out.filter((l) => l.length > 1 && l.some((q) => distM(q, l[0]) > 0.3));
+  }
+  // A zone street that ends just past a city street, or just short of it, is drawn to meet it.
+  const STREET_HALF_M = 2.6;
+  function meetRoads(pts) {
+    if (!roads.index || pts.length < 2) return pts;
+    const shut = closedKeys(), kx = 111320 * Math.cos(pts[0][1] * RAD);
+    const end = (l) => {
+      const e = l[0], p = l[1], dx = (p[0] - e[0]) * kx, dy = (p[1] - e[1]) * 111320, len = Math.hypot(dx, dy);
+      if (len < 1) return l;
+      const ux = dx / len, uy = dy / len, seen = new Set();
+      let best = null;
+      const cx = Math.floor(e[0] / ROAD_CELL), cy = Math.floor(e[1] / ROAD_CELL);
+      for (let x = cx - 1; x <= cx + 1; x++) for (let y = cy - 1; y <= cy + 1; y++) for (const sg of roads.index.get(x + ":" + y) || []) {
+        if (seen.has(sg) || shut.has(roadKey(sg[0], sg[1]))) continue;
+        seen.add(sg);
+        // the city street in metres from the end, along (s) and across (t) the last piece
+        const [A, B] = [sg[0], sg[1]].map((q) => { const X = (q[0] - e[0]) * kx, Y = (q[1] - e[1]) * 111320; return [X * ux + Y * uy, Y * ux - X * uy]; });
+        if (A[1] * B[1] > 0 || Math.abs(B[1] - A[1]) < 0.5 * Math.hypot(B[0] - A[0], B[1] - A[1])) continue; // no crossing, or too slanted
+        const at = A[0] + ((B[0] - A[0]) * -A[1]) / (B[1] - A[1] || 1);
+        if (at > -8 && at < Math.min(12, len - 1) && (!best || Math.abs(at) < Math.abs(best.at))) best = { at, half: halfOf(sg) };
+      }
+      if (!best) return l;
+      const d = best.at + Math.max(0, STREET_HALF_M - best.half); // its round end stays inside the street it meets
+      return d >= len ? l : [[e[0] + (ux * d) / kx, e[1] + (uy * d) / 111320]].concat(l.slice(1));
+    };
+    return end(end(pts).slice().reverse()).slice().reverse();
+  }
   function closedData() {
+    ground.left = GROUND_BATCH;
+    ground.more = false;
+    const data = closedLines();
+    if (ground.more && !ground.timer) ground.timer = setTimeout(guard("ground", () => ((ground.timer = null), readGround())), 60);
+    return data;
+  }
+  function closedLines() {
     const L = state.ledger, features = [], edit = state.draw.phase === "streets";
     const list = !L ? [] : edit ? state.draw.closed || [] : L.closedRoads || [];
-    const zones = list.length ? liveZones(L) : [];
     const shut = new Set();
     for (const c of list) for (let i = 1; i < c.pts.length; i++) shut.add(roadKey(c.pts[i - 1], c.pts[i]));
     for (const c of list) {
-      if (c.gen || !zones.some((z) => outlinesOf(z).some((o) => lineTouches(c.pts, o)))) continue; // its zone is gone
+      if (c.gen) continue; // not in the game's own roads
+      // Up to the edge of a street that stays; past the end of one that just stops, which the game draws round
       const cutEnd = (pts) => {
-        const open = roadsAt(pts[0]).filter((sg) => !shut.has(roadKey(sg[0], sg[1])));
-        let left = open.length ? Math.max(...open.map((sg) => sg[2])) * 0.8 : 0;
+        const at = roadsAt(pts[0]), open = at.filter((sg) => !shut.has(roadKey(sg[0], sg[1])));
         const out = pts.slice();
+        if (!open.length) {
+          const d = distM(out[0], out[1]), k = -(half + 0.8) / (d || 1);
+          return d ? [[out[0][0] + (out[1][0] - out[0][0]) * k, out[0][1] + (out[1][1] - out[0][1]) * k]].concat(out) : out;
+        }
+        let left = Math.max(...open.map(halfOf)) - 0.1;
         while (left > 0 && out.length >= 2) {
           const d = distM(out[0], out[1]);
           if (d > left) { const k = left / d; out[0] = [out[0][0] + (out[1][0] - out[0][0]) * k, out[0][1] + (out[1][1] - out[0][1]) * k]; return out; }
@@ -5971,22 +6650,38 @@
         }
         return out;
       };
+      const own = segsOf([c.pts]).flatMap(([a, b]) => { const k = roadKey(a, b); return roadsAt(a).filter((sg) => roadKey(sg[0], sg[1]) === k).map(halfOf); });
+      const half = own.length ? Math.max(...own) : ROAD_HALF_M.minor;
       const pts = cutEnd(cutEnd(c.pts).reverse());
-      if (pts.length >= 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: pts }, properties: { w: c.w * 2 + 4 } });
+      const w = half * 2 + 1.5;
+      if (pts.length < 2) continue;
+      for (const piece of offTracks(pts, 0)) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: piece }, properties: { w } });
+      for (const g of groundAlong(pts, w)) for (const piece of offTracks(g.pts, 0)) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: piece }, properties: { w, c: g.c, o: g.o } });
     }
     return { type: "FeatureCollection", features };
   }
+  // do two lines come within m metres of each other?
+  function linesNear(a, b, m) {
+    const A = ringBox(a), B = ringBox(b), dy = m / 111320, dx = dy / Math.cos(A[1] * RAD);
+    if (A[0] - dx > B[2] || B[0] - dx > A[2] || A[1] - dy > B[3] || B[1] - dy > A[3]) return false;
+    const near = nearLines(segsOf([b]), m);
+    return segsOf([a]).some(([p, q]) => { const n = Math.max(1, Math.ceil(distM(p, q) / 5)); for (let k = 0; k <= n; k++) if (near([p[0] + ((q[0] - p[0]) * k) / n, p[1] + ((q[1] - p[1]) * k) / n])) return true; return false; });
+  }
   function streetsData() {
-    const features = [];
+    const features = [], paint = cityList("closedRoads").filter((c) => !c.gen);
+    const put = (l, open) => {
+      const pts = meetRoads(l), over = paint.some((c) => linesNear(pts, c.pts, 9)) ? 1 : 0; // else the paint would cover it
+      for (const piece of over ? offTracks(pts, STREET_HALF_M) : [pts]) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: piece }, properties: { open, over } });
+    };
     const L = state.ledger;
     const t = nowT();
     if (L)
       for (const z of liveZones(L)) {
         if (state.draw.phase === "streets") continue; // being edited: shown by the drawing layer
         const open = z.model === "build" || zoneBuiltNow(z, t) > 0 ? 1 : 0; // planned streets are faint until work starts
-        for (const l of z.streets || []) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: l }, properties: { open } });
+        for (const l of z.streets || []) put(l, open);
       }
-    if (L && state.draw.phase !== "streets") for (const x of L.userStreets || []) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: x.pts }, properties: { open: 0 } });
+    if (L && state.draw.phase !== "streets") for (const x of L.userStreets || []) put(x.pts, 0);
     return { type: "FeatureCollection", features };
   }
   function drawData() {
@@ -5999,6 +6694,16 @@
       if (verts.length >= 3) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(verts)] }, properties: { kind: "shape" } });
       else if (verts.length === 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: verts }, properties: { kind: "shape" } });
       d.verts.forEach((v) => features.push({ type: "Feature", geometry: { type: "Point", coordinates: v }, properties: { kind: "vertex" } }));
+    }
+    if (d.phase === "reshape" && d.shape) {
+      if (d.rings) for (const f of d.rings) features.push(f);
+      if (state.ledger) for (const z of liveZones(state.ledger)) for (const ring of outlinesOf(z)) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(ring)] }, properties: { kind: "zoneEdge" } });
+      for (const g of d.shape) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(g)] }, properties: { kind: "shape" } });
+      for (const g of d.shape)
+        g.forEach((q, i) => {
+          features.push({ type: "Feature", geometry: { type: "Point", coordinates: midOf(g, i) }, properties: { kind: "mid" } });
+          features.push({ type: "Feature", geometry: { type: "Point", coordinates: q }, properties: { kind: "vertex" } });
+        });
     }
     if (d.phase === "protect") {
       if (state.ledger) for (const z of liveZones(state.ledger)) for (const ring of outlinesOf(z)) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(ring)] }, properties: { kind: "zoneEdge" } });
@@ -6013,6 +6718,11 @@
       d.lines.forEach((l, i) => features.push({ type: "Feature", geometry: { type: "LineString", coordinates: l }, properties: { kind: d.erase && i === d.hoverLine ? "streetDel" : "street" } }));
       for (const l of gridStreets()) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: l }, properties: { kind: "grid" } });
       for (const c of d.closed || []) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: c.pts }, properties: { kind: "closed" } });
+      if (d.box && d.box.ring) {
+        features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(d.box.ring)] }, properties: { kind: "pick" } });
+        const { lines, grid, blocks } = d.box.hits;
+        if (lines.length + grid.length + blocks.length <= BOX_MAX) for (const l of lines.concat(grid, blocks.map((b) => b.pts))) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: l }, properties: { kind: "streetDel" } });
+      }
       if (d.erase && d.hoverRoad) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: d.hoverRoad }, properties: { kind: "streetDel" } });
       const cur = d.verts.concat(d.hover && d.verts.length ? [d.hover] : []);
       if (cur.length >= 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: cur }, properties: { kind: "street" } });
@@ -6033,12 +6743,12 @@
         }
       }
     }
-    if (d.phase === "pickDelete" && state.ledger) {
+    if ((d.phase === "pickDelete" || d.phase === "pickShape") && state.ledger) {
       for (const z of liveZones(state.ledger)) {
         const kind = z.id === d.zoneId ? "pickSel" : z.id === d.hover ? "pick" : "zoneEdge";
         for (const ring of outlinesOf(z)) features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(ring)] }, properties: { kind } });
       }
-      (state.ledger.protected || []).forEach((a, i) => {
+      if (d.phase === "pickDelete") (state.ledger.protected || []).forEach((a, i) => {
         const id = "p:" + i, kind = id === d.zoneId ? "pickSel" : id === d.hover ? "pick" : "protect";
         features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(a.pts)] }, properties: { kind } });
       });
@@ -6058,8 +6768,9 @@
           source: SRC.closed,
           layout: { "line-cap": "butt", "line-join": "round" },
           paint: {
-            "line-color": landColor(),
-            "line-width": ["interpolate", ["exponential", 2], ["zoom"]].concat(...[10, 12, 14, 16, 18, 20, 22].map((q) => [q, ["max", 3, ["*", ["get", "w"], pxPerM(q)]]])),
+            "line-color": closedColor(),
+            "line-opacity": ["coalesce", ["get", "o"], 1],
+            "line-width": ["interpolate", ["exponential", 2], ["zoom"]].concat(...[10, 12, 14, 16, 18, 20, 22].map((q) => [q, ["max", 1.5, ["*", ["get", "w"], pxPerM(q)]]])),
           },
         },
         anchor: true,
@@ -6070,6 +6781,23 @@
           id: LYR.streets,
           type: "line",
           source: SRC.streets,
+          filter: ["!=", ["get", "over"], 1],
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": roadColor,
+            "line-width": ["interpolate", ["exponential", 2], ["zoom"], 12, 0.8, 15, 3.5, 17, 11, 19, 40],
+            "line-opacity": ["match", ["get", "open"], 1, 1, 0.4],
+          },
+        },
+        anchor: "under", // the game's buildings stand on it
+      },
+      {
+        src: SRC.streets,
+        spec: {
+          id: LYR.streetsOver,
+          type: "line",
+          source: SRC.streets,
+          filter: ["==", ["get", "over"], 1],
           layout: { "line-cap": "round", "line-join": "round" },
           paint: {
             "line-color": roadColor,
@@ -6087,7 +6815,7 @@
           source: SRC.buildings,
           paint: {
             "fill-extrusion-color": buildingColorExpr(),
-            "fill-extrusion-height": ["*", ["get", "height"], heightMod],
+            "fill-extrusion-height": topExpr(heightMod),
             "fill-extrusion-base": ["*", ["get", "base"], heightMod],
             "fill-extrusion-opacity": 1,
             "fill-extrusion-vertical-gradient": true,
@@ -6105,7 +6833,7 @@
           id: LYR.drawLine,
           type: "line",
           source: SRC.draw,
-          filter: ["!=", ["get", "kind"], "vertex"],
+          filter: ["!", ["in", ["get", "kind"], ["literal", ["vertex", "mid"]]]],
           paint: {
             "line-color": ["match", ["get", "kind"], "street", "#7dd3fc", "streetDel", "#ef4444", "closed", "#fb7185", "grid", "#5b8fc7", "pick", "#f87171", "pickSel", "#ef4444", "bpick", "#fbbf24", "bsel", "#f59e0b", "bgone", "#94a3b8", "protect", "#4ade80", "zoneEdge", "rgba(167, 139, 250, 0.6)", "r400", "rgb(168, 202, 168)", "r800", "rgba(168, 202, 168, 0.6)", "r1200", "rgba(168, 202, 168, 0.3)", "#a78bfa"],
             "line-width": ["match", ["get", "kind"], "shape", 2, "protect", 2, "street", 4, "streetDel", 6, "closed", 2, "grid", 3, "pick", 2, "pickSel", 3, "bpick", 2, "bsel", 3, 1],
@@ -6114,7 +6842,7 @@
       },
       {
         src: SRC.draw,
-        spec: { id: LYR.drawPts, type: "circle", source: SRC.draw, filter: ["==", ["get", "kind"], "vertex"], paint: { "circle-radius": 5, "circle-color": "#ffffff", "circle-stroke-color": "#7c3aed", "circle-stroke-width": 2 } },
+        spec: { id: LYR.drawPts, type: "circle", source: SRC.draw, filter: ["in", ["get", "kind"], ["literal", ["vertex", "mid"]]], paint: { "circle-radius": ["match", ["get", "kind"], "mid", 3.5, 5], "circle-color": ["match", ["get", "kind"], "mid", "#c4b5fd", "#ffffff"], "circle-stroke-color": "#7c3aed", "circle-stroke-width": 2 } },
       },
     ];
   }
@@ -6131,7 +6859,7 @@
   const AIR_FILL_A = 70, AIR_EDGE_A = 220; // alpha of the bands and of their outlines
   const AIR_MAX_PX = 1600;
   // shown when asked for, and always while a zone is being drawn
-  const airShown = () => !!(runways.list && runways.list.length && state.settings.showOverlay && (state.settings.showAirport || state.draw.phase === "shape" || state.draw.phase === "confirm"));
+  const airShown = () => !!(runways.list && runways.list.length && state.settings.showOverlay && (state.settings.showAirport || state.draw.phase === "shape" || state.draw.phase === "confirm" || state.draw.phase === "reshape"));
   // runways within 6 km of each other belong to one airport
   let airGroups = { ver: -1, list: [] };
   function airportGroups() {
@@ -6242,7 +6970,220 @@
     };
     next();
   }
-  const SOURCE_DATA = { [SRC.closed]: closedData, [SRC.streets]: streetsData, [SRC.sites]: sitesData, [SRC.zones]: zonesData, [SRC.buildings]: buildingsData, [SRC.draw]: drawData };
+  // ---- paint and streets behind buildings
+  // The map draws line layers without a depth test once 3D buildings are on screen, so lines above the game's
+  // roads (LYR.closed, LYR.streetsOver) would show through every building. This layer draws both instead, tested
+  // against the buildings the way the game's own roads are. The line layers stay for 3D terrain, which lays them
+  // over the hills, and for when this layer can't run.
+  const flat = { closed: null, streets: null, zones: null, stamp: 0, built: "", ok: null, gl: null, n: 0 };
+  const flatKeep = (key, data) => { flat[key] = data; flat.stamp++; safe(() => getMap().triggerRepaint(), null); return data; };
+  const flatX = (lng) => (lng + 180) / 360, flatY = (lat) => (1 - Math.asinh(Math.tan(lat * RAD)) / Math.PI) / 2;
+  let colorCtx = null;
+  const colorSeen = new Map();
+  function rgbaOf(col) { // any CSS colour as 0..1 channels
+    const t = String(col);
+    if (colorSeen.has(t)) return colorSeen.get(t);
+    const hex = /^#([0-9a-f]{6})$/i.exec(t), rgb = /^rgba?\(([^)]+)\)$/i.exec(t);
+    let c = null;
+    if (hex) c = [0, 2, 4].map((i) => parseInt(hex[1].substr(i, 2), 16) / 255).concat(1);
+    else if (rgb) { const v = rgb[1].split(/[,\s/]+/).map(parseFloat); c = [v[0] / 255, v[1] / 255, v[2] / 255, v[3] >= 0 ? v[3] : 1]; }
+    else {
+      colorCtx = colorCtx || safe(() => document.createElement("canvas").getContext("2d", { willReadFrequently: true }), null);
+      if (colorCtx) { colorCtx.clearRect(0, 0, 1, 1); colorCtx.fillStyle = "#000"; colorCtx.fillStyle = t; colorCtx.fillRect(0, 0, 1, 1); c = Array.from(colorCtx.getImageData(0, 0, 1, 1).data, (v) => v / 255); }
+    }
+    if (!c || c.some((v) => !(v >= 0))) c = [0, 0, 0, 1];
+    if (colorSeen.size > 500) colorSeen.clear();
+    colorSeen.set(t, c);
+    return c;
+  }
+  const mixed = (c, under, o) => { const a = c[3] * o; return [0, 1, 2].map((i) => c[i] * a + under[i] * (1 - a)); };
+  // Triangles for them: x, y (map units from an origin), which way the edge lies, width in metres (0: a street, whose
+  // width follows the zoom; below 0: a dashed outline, in pixels), colour, distance along the line. All opaque, faint ones mixed with the land, so pieces can overlap at bends.
+  function flatMesh() {
+    const land = rgbaOf(landColor()), road = rgbaOf(roadColorNow()), v = [], zones = (state.settings.showOverlay && flat.zones && flat.zones.features) || [];
+    const lines = [flat.closed, flat.streets].flatMap((d) => (d ? d.features : [])).map((f) => f.geometry.coordinates).concat(zones.map((f) => f.geometry.coordinates[0])), first = lines.find((c) => c && c.length);
+    if (!first) return { v: new Float32Array(0), origin: [0, 0], cos: 1 };
+    const q0 = first[0], ox = flatX(q0[0]), oy = flatY(q0[1]);
+    let far = 0; // along a dashed line, in map units
+    const line = (pts, w, c, round) => {
+      const P = pts.map((q) => [flatX(q[0]) - ox, flatY(q[1]) - oy]), put = (q, x, y, d) => v.push(q[0], q[1], x, y, w, c[0], c[1], c[2], d || 0);
+      far = 0;
+      const disc = (q) => { for (let k = 0; k < 12; k++) { const a = (k * Math.PI) / 6, b = ((k + 1) * Math.PI) / 6; put(q, 0, 0), put(q, Math.cos(a), Math.sin(a)), put(q, Math.cos(b), Math.sin(b)); } };
+      for (let i = 1; i < P.length; i++) {
+        const a = P[i - 1], b = P[i], dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+        if (!len) continue;
+        const x = -dy / len, y = dx / len;
+        const e = far + len;
+        put(a, x, y, far), put(a, -x, -y, far), put(b, x, y, e), put(b, x, y, e), put(a, -x, -y, far), put(b, -x, -y, e);
+        far = e;
+        if (i > 1 && w >= 0) disc(a);
+      }
+      if (round) disc(P[0]), disc(P[P.length - 1]);
+    };
+    for (const f of (flat.closed || { features: [] }).features) {
+      const pr = f.properties;
+      line(f.geometry.coordinates, pr.w, mixed(pr.c ? rgbaOf(pr.c) : land, land, pr.o == null ? 1 : pr.o), false);
+    }
+    for (const f of (flat.streets || { features: [] }).features) if (f.properties.over === 1) line(f.geometry.coordinates, 0, mixed(road, land, f.properties.open === 1 ? 1 : 0.4), true);
+    for (const f of zones) line(f.geometry.coordinates[0], -2, mixed(rgbaOf(f.properties.kind === "protected" ? "#4ade80" : "#a78bfa"), land, 0.9), false);
+    return { v: new Float32Array(v), origin: [ox, oy], cos: Math.cos(q0[1] * RAD) };
+  }
+  const STREET_PX = [[12, 0.8], [15, 3.5], [17, 11], [19, 40]]; // as in the line layers: exponential between zooms
+  function streetPx(zoom) {
+    const S = STREET_PX;
+    if (zoom <= S[0][0]) return S[0][1];
+    for (let i = 1; i < S.length; i++) if (zoom <= S[i][0]) { const [z0, a] = S[i - 1], [z1, b] = S[i]; return a + ((b - a) * (Math.pow(2, zoom - z0) - 1)) / (Math.pow(2, z1 - z0) - 1); }
+    return S[S.length - 1][1];
+  }
+  // Everything on the ground is drawn a small depth step towards the camera so it doesn't flicker. The game pins its
+  // roads to one step, except the tiled ones: theirs grows with every tile on screen, far enough to show small
+  // streets through buildings. Those get the same step as the rest here.
+  const ROAD_STEP = -100;
+  function pinRoadTiles(layers) {
+    for (const l of layers) {
+      if (!/^road-lines-.*-tiled$/.test(l.id)) continue;
+      const proto = Object.getPrototypeOf(l), own = l.getSubLayerProps;
+      if (typeof own !== "function" || own.tod || !Object.prototype.hasOwnProperty.call(proto, "renderLayers")) continue;
+      const pinned = function (...a) { const out = own.apply(this, a); return /^road-lines-/.test(this.id) ? { ...out, getPolygonOffset: () => [0, ROAD_STEP] } : out; };
+      pinned.tod = true;
+      proto.getSubLayerProps = pinned;
+      safe(() => l.setNeedsUpdate(), null);
+    }
+  }
+  // One step nearer than the nearest road on screen. Roads without a pinned step count up through their group.
+  function roadDepthStep() {
+    const mgr = safe(() => getMap().__deck.layerManager, null), all = (mgr && safe(() => mgr.getLayers(), null)) || safe(deckLayers, []);
+    let n = 0, near = ROAD_STEP;
+    safe(() => pinRoadTiles(all), null);
+    for (const l of all) {
+      let top = l, shown = true;
+      for (let q = l; q; q = q.parent) { top = q; if (q.props && q.props.visible === false) shown = false; }
+      if (!shown || !top.props || top.props.beforeId !== "neighborhood-labels") continue;
+      if (/^road-lines/.test(top.id) && !l.isComposite) { const at = safe(() => l.props.getPolygonOffset({ layerIndex: n })[1], 0); if (at < near) near = at; }
+      n++;
+    }
+    return near - 100;
+  }
+  const roads3dLayer = {
+    id: LYR.roads3d,
+    type: "custom",
+    renderingMode: "3d",
+    onAdd(map, gl) { safe(() => this.setup(gl), (flat.ok = false)); },
+    setup(gl) {
+      flat.gl = gl;
+      flat.built = "";
+      const sh = (type, src) => {
+        const x = gl.createShader(type);
+        gl.shaderSource(x, src);
+        gl.compileShader(x);
+        if (!gl.getShaderParameter(x, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(x));
+        return x;
+      };
+      const p = gl.createProgram();
+      gl.attachShader(p, sh(gl.VERTEX_SHADER, `#version 300 es
+        in vec2 a_pos; in vec2 a_dir; in float a_w; in vec3 a_col; in float a_d;
+        uniform mat4 u_m; uniform float u_px; uniform float u_metre; uniform float u_street; uniform float u_dash;
+        out vec3 v_col; out float v_d;
+        void main() { float w = a_w > 0.0 ? max(1.5 * u_px, a_w * u_metre) : a_w < 0.0 ? -a_w * u_px : u_street * u_px; v_d = a_w < 0.0 ? a_d / u_dash : 0.0; v_col = a_col; gl_Position = u_m * vec4(a_pos + a_dir * w * 0.5, 0.0, 1.0); }`));
+      gl.attachShader(p, sh(gl.FRAGMENT_SHADER, `#version 300 es
+        precision highp float; in vec3 v_col; in float v_d; out vec4 o; void main() { if (fract(v_d) > 0.5714) discard; o = vec4(v_col, 1.0); }`));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || "no program");
+      flat.p = p;
+      flat.u = Object.fromEntries(["u_m", "u_px", "u_metre", "u_street", "u_dash"].map((k) => [k, gl.getUniformLocation(p, k)]));
+      flat.vao = gl.createVertexArray();
+      flat.buf = gl.createBuffer();
+      gl.bindVertexArray(flat.vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, flat.buf);
+      [["a_pos", 2, 0], ["a_dir", 2, 8], ["a_w", 1, 16], ["a_col", 3, 20], ["a_d", 1, 32]].forEach(([k, n, at]) => { const i = gl.getAttribLocation(p, k); gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, n, gl.FLOAT, false, 36, at); });
+      gl.bindVertexArray(null);
+      flat.ok = true;
+    },
+    onRemove(map, gl) { safe(() => { gl.deleteProgram(flat.p); gl.deleteBuffer(flat.buf); gl.deleteVertexArray(flat.vao); }, null); flat.gl = null; flat.ok = null; },
+    render(gl, args) {
+      try {
+        if (flat.gl !== gl || !gl.isProgram(flat.p)) this.setup(gl); // the graphics context was lost
+        const key = flat.stamp + "|" + landColor() + "|" + roadColorNow() + "|" + !!state.settings.showOverlay;
+        gl.bindVertexArray(flat.vao);
+        if (key !== flat.built) {
+          const m = flatMesh();
+          Object.assign(flat, { built: key, n: m.v.length / 9, origin: m.origin, cos: m.cos });
+          gl.bindBuffer(gl.ARRAY_BUFFER, flat.buf);
+          gl.bufferData(gl.ARRAY_BUFFER, m.v, gl.DYNAMIC_DRAW);
+        }
+        if (flat.n) {
+          const map = getMap(), zoom = map.getZoom(), P = args.defaultProjectionData, M = Float64Array.from((P && (P.fallbackMatrix || P.mainMatrix)) || args.modelViewProjectionMatrix), [x, y] = flat.origin;
+          for (let i = 0; i < 4; i++) M[12 + i] += M[i] * x + M[4 + i] * y; // from the origin: 32-bit positions alone would jitter
+          gl.useProgram(flat.p);
+          gl.uniformMatrix4fv(flat.u.u_m, false, new Float32Array(M));
+          gl.uniform1f(flat.u.u_px, 1 / (512 * Math.pow(2, zoom)));
+          gl.uniform1f(flat.u.u_metre, 1 / (40075016 * flat.cos));
+          gl.uniform1f(flat.u.u_street, streetPx(zoom));
+          gl.uniform1f(flat.u.u_dash, 7 / (512 * Math.pow(2, Math.floor(zoom))));
+          gl.disable(gl.CULL_FACE);
+          gl.disable(gl.BLEND);
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LEQUAL);
+          gl.depthMask(false);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(0, roadDepthStep());
+          gl.drawArrays(gl.TRIANGLES, 0, flat.n);
+          gl.polygonOffset(0, 0);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        }
+        gl.bindVertexArray(null);
+      } catch (e) {
+        if (flat.ok !== false) console.warn(TAG + " streets are drawn without depth", e);
+        flat.ok = false;
+        setTimeout(guard("roads", syncRoads3d), 0);
+      }
+    },
+  };
+  // ---- transit lines behind buildings
+  // On flat maps the game draws its lines over everything. In a tilted view they are drawn here with the same depth
+  // test as its roads. They stay on top while the game's construction panel is open, from straight above, and in 3D
+  // terrain, where the game does this itself. In the order the game draws them:
+  const LINE_LAYERS = [/^(construction-|preview-)?tracks-base(-3d|-under)?$/, /^platform-polygons-(cover-top|roof)$/, /^(construction-|preview-)?tracks(-3d|-under)?$/, /^track-arrows-path$/, /^routes(-simple)?-under$/, /^portolan-ribbons-under$/, /^route-arrows-path$/];
+  function linesBehind() {
+    if (state.settings.linesBehind === false || !state.settings.enabled || heightMod <= 0) return false;
+    const map = getMap();
+    if (!map || safe(() => map.getTerrain && map.getTerrain(), null)) return false;
+    return !safe(deckLayers, []).some((l) => l.id === "bore-segments-endpoints" && l.props.visible); // shown only with that panel
+  }
+  function hookLines() {
+    const some = safe(deckLayers, [])[0];
+    let proto = some && Object.getPrototypeOf(some);
+    while (proto && !Object.prototype.hasOwnProperty.call(proto, "_drawLayer")) proto = Object.getPrototypeOf(proto);
+    if (!proto || (hookLines.fn && proto._drawLayer === hookLines.fn)) return;
+    const own = proto._drawLayer.tod || proto._drawLayer; // an earlier load of the mod may have been here
+    const fn = function (o) {
+      let args = o;
+      try {
+        let top = this;
+        while (top.parent) top = top.parent;
+        const at = LINE_LAYERS.findIndex((re) => re.test(top.id));
+        if (at >= 0 && o && linesBehind()) {
+          const pr = o.parameters || {};
+          // just above the roads, each kind a little above the one before
+          args = { ...o, uniforms: { ...o.uniforms, layerIndex: 3 + at * 0.1 }, parameters: pr.depthCompare === "always" ? { ...pr, depthCompare: "less-equal" } : pr };
+        }
+      } catch (e) { args = o; }
+      return own.call(this, args);
+    };
+    fn.tod = own;
+    hookLines.fn = proto._drawLayer = fn;
+  }
+  // Either the depth-tested layer shows, or the two line layers do
+  function syncRoads3d() {
+    const map = getMap();
+    if (!map || !map.getLayer(LYR.closed)) return;
+    const on = !!map.getLayer(LYR.roads3d) && flat.ok === true && !safe(() => map.getTerrain && map.getTerrain(), null);
+    const show = (id, vis) => { if (map.getLayer(id) && (map.getLayoutProperty(id, "visibility") || "visible") !== vis) map.setLayoutProperty(id, "visibility", vis); };
+    show(LYR.roads3d, on ? "visible" : "none");
+    for (const id of [LYR.closed, LYR.streetsOver]) show(id, on ? "none" : "visible");
+    show(LYR.zoneLine, on || !state.settings.showOverlay ? "none" : "visible");
+  }
+  const SOURCE_DATA = { [SRC.closed]: () => flatKeep("closed", closedData()), [SRC.streets]: () => flatKeep("streets", streetsData()), [SRC.sites]: sitesData, [SRC.zones]: () => flatKeep("zones", zonesData()), [SRC.buildings]: buildingsData, [SRC.draw]: drawData };
 
   // Redevelopment layers go right above the game's own buildings so tracks, stations and demand
   // circles stay on top of them.
@@ -6267,9 +7208,12 @@
         if (layersFresh && map.getLayer(spec.id)) continue;
         if (map.getLayer(spec.id)) map.removeLayer(spec.id);
         if (wantAnchor && anchor === undefined) anchor = buildingAnchor(map);
-        api.map.registerLayer(spec, wantAnchor ? anchor : undefined);
+        const under = wantAnchor === "under" && map.getLayer(GAME_BUILDINGS) ? GAME_BUILDINGS : null;
+        api.map.registerLayer(spec, under || (wantAnchor ? anchor : undefined));
       }
       if (map.getLayer(LYR.zoneClear)) map.removeLayer(LYR.zoneClear); // v2.0 drew cleared ground; no longer used
+      if (!layersFresh && map.getLayer(LYR.roads3d)) map.removeLayer(LYR.roads3d); // left by an earlier load of the mod
+      if (!map.getLayer(LYR.roads3d)) safe(() => map.addLayer(roads3dLayer), null);
       layersFresh = true;
       if (updateData)
         for (const key of Object.keys(SOURCE_DATA)) {
@@ -6278,13 +7222,16 @@
         }
       keepAboveShadows();
       keepAboveRoads();
+      safe(syncRoads3d);
+      safe(hookLines);
+      safe(hideNames);
       refreshAir(); // also brings the airport images back if the map dropped them
       if (updateData) {
         applyHiddenBuildings();
         scheduleScan(); // also picks up zones laid out while they were off screen
       }
       const vis = state.settings.showOverlay ? "visible" : "none";
-      for (const id of [LYR.sites, LYR.zoneLine, LYR.protectFill]) if (map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== vis) map.setLayoutProperty(id, "visibility", vis);
+      for (const id of [LYR.sites, LYR.protectFill]) if (map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== vis) map.setLayoutProperty(id, "visibility", vis);
     } catch (e) {
       console.warn(TAG + " map update failed", e);
     }
@@ -6312,19 +7259,40 @@
     const next = order[si + 1];
     safe(() => (next ? map.moveLayer(LYR.buildings, next) : map.moveLayer(LYR.buildings)), null);
   }
-  // The paint over closed streets goes right on top of the game's roads: under its tracks and buildings.
+  // The paint over closed streets, and any zone street it would cover, go above the game's roads and tracks.
   function keepAboveRoads() {
     const map = getMap();
     if (!map || !map.getLayer(LYR.closed)) return;
     const order = safe(() => (map.getLayersOrder ? map.getLayersOrder() : map.style && map.style._order), null);
     if (!Array.isArray(order)) return;
+    // plain streets lie under the game's buildings, which would otherwise be see-through to them
+    const gb = order.indexOf(GAME_BUILDINGS);
+    if (gb >= 0 && order.indexOf(LYR.streets) > gb) safe(() => map.moveLayer(LYR.streets, GAME_BUILDINGS), null);
     let ri = -1;
     order.forEach((id, i) => { if (/^(road-lines|roads-draped)/.test(id)) ri = i; });
-    if (ri < 0 || order[ri + 1] === LYR.closed) return;
+    if (ri < 0) return;
+    // The game keeps its roads, tracks and trains together right before this layer, and moves out anything put among
+    // them. Until the layer is there, wait: they would trade places for ever.
+    const end = order.indexOf("neighborhood-labels");
+    if (/^road-lines/.test(order[ri]) || ri < end) {
+      if (end < 0) return;
+      ri = Math.max(ri, end);
+    }
+    const ours = [LYR.closed, LYR.streetsOver, LYR.roads3d], mine = ours.filter((id) => order.includes(id));
+    if (mine.every((id, i) => order[ri + 1 + i] === id)) return;
     // @dev-start
     if (!keepAboveRoads.told) (keepAboveRoads.told = true), console.log(TAG + " road layers: " + order.filter((id) => /road|track|building|tod-/i.test(id)).join(", "));
     // @dev-end
-    safe(() => (order[ri + 1] ? map.moveLayer(LYR.closed, order[ri + 1]) : map.moveLayer(LYR.closed)), null);
+    const next = order.slice(ri + 1).find((id) => !ours.includes(id));
+    for (const id of mine) safe(() => (next ? map.moveLayer(id, next) : map.moveLayer(id)), null);
+  }
+  // Seen from above our buildings are flat, but stay four pixels thick at any zoom: flat on the ground they could not
+  // cover the streets under them.
+  function topExpr(m) {
+    const top = ["*", ["get", "height"], m];
+    if (m >= 1) return top;
+    const lat = safe(() => getMap().getCenter().lat, 0) || 0, px4 = (z) => (4 * 40075016 * Math.cos(lat * RAD)) / (512 * Math.pow(2, z));
+    return ["interpolate", ["exponential", 0.5], ["zoom"], 8, ["max", top, px4(8)], 22, ["max", top, px4(22)]];
   }
   function syncPitch() {
     const map = getMap();
@@ -6334,7 +7302,7 @@
     heightMod = m;
     safe(() => {
       if (!map.getLayer(LYR.buildings)) return;
-      map.setPaintProperty(LYR.buildings, "fill-extrusion-height", ["*", ["get", "height"], m]);
+      map.setPaintProperty(LYR.buildings, "fill-extrusion-height", topExpr(m));
       map.setPaintProperty(LYR.buildings, "fill-extrusion-base", ["*", ["get", "base"], m]);
     }, null);
   }
@@ -6559,6 +7527,7 @@
     emit();
     if (["showOverlay", "showAirport", "intensity", "organic", "gamePace"].includes(key)) refreshMap(true);
     if (["buildingStyle", "roadStyle", "roadColor"].includes(key)) applyColors(true);
+    if (key === "linesBehind") safe(() => getMap().triggerRepaint(), null);
   }
 
   // @dev-start
@@ -6665,11 +7634,11 @@
     return hits[0] || null;
   }
   // the smallest zone or protected area under the cursor: a zone id, or "p:<index>"
-  function pickAt(loc) {
+  function pickAt(loc, zonesOnly) {
     if (!state.ledger) return null;
     const area = (ring) => { const b = ringBox(ring); return (b[2] - b[0]) * (b[3] - b[1]); };
     const hits = liveZones(state.ledger).filter((z) => z.polygon && pointInPolygon(loc, z.polygon)).map((z) => ({ id: z.id, a: area(z.polygon) }));
-    (state.ledger.protected || []).forEach((x, i) => x.pts && x.pts.length >= 3 && pointInPolygon(loc, x.pts) && hits.push({ id: "p:" + i, a: area(x.pts) }));
+    if (!zonesOnly) (state.ledger.protected || []).forEach((x, i) => x.pts && x.pts.length >= 3 && pointInPolygon(loc, x.pts) && hits.push({ id: "p:" + i, a: area(x.pts) }));
     hits.sort((a, b) => a.a - b.a);
     return hits.length ? hits[0].id : null;
   }
@@ -6707,14 +7676,20 @@
     if (fp) (e.at = round6(lotCenter(fp.ring))), (e.lot = { ring: fp.ring, height: fp.height, lm: fp.lm, ov: fp.ov }), fp.lm ? (e.lm = true) : delete e.lm;
     if (!e.form) delete e.form;
     if (!e.h || (fp && Math.abs(e.h - fp.height) < 0.5)) delete e.h;
+    if (patch.wd) {
+      delete e.ws;
+      const f = fp && ringFrame(fp.ring);
+      if (f && Math.abs(f.lu * 2 - e.wd[0]) < 0.05 && Math.abs(f.lv * 2 - e.wd[1]) < 0.05) delete e.wd; // its own size
+    } else if ("ws" in patch) delete e.wd;
+    if (!e.wd) delete e.wd;
     if (!e.ws || Math.abs(e.ws - 1) < 0.001) delete e.ws;
     if (!e.mv || (!e.mv[0] && !e.mv[1])) delete e.mv;
     if (!e.gone) delete e.gone;
     z.edits = Object.assign({}, z.edits);
-    if (e.form || e.ws || e.h || e.mv || e.gone) z.edits[key] = e;
+    if (e.form || e.ws || e.wd || e.h || e.mv || e.gone) z.edits[key] = e;
     else delete z.edits[key];
     if (!Object.keys(z.edits).length) delete z.edits;
-    if ("ws" in patch || "mv" in patch || "gone" in patch) {
+    if ("ws" in patch || "wd" in patch || "mv" in patch || "gone" in patch) {
       // what it stands on changed: which of the game's buildings, and which old ones, it replaces
       if (z.towers) legacyHitCache.delete(z.towers);
       covered.delete(z.id);
@@ -6814,6 +7789,46 @@
   const Steps = (lines) => h("div", { className: "flex flex-col gap-1" }, lines.filter(Boolean).map((t, i) => h("p", { key: i, className: "text-sm text-muted-foreground" }, "\u2022 " + t)));
   // Height limit: a slider from 60 m to 1,000 m plus No limit. On a zone it changes only on Apply
   // (each change re-plans the lots and may cost or refund); while drawing a zone it applies at once.
+  const SIDE_MIN_M = 5, SIDE_MAX_M = 250;
+  // A size in metres: a box to type in, one-metre buttons and a slider
+  function SizeField(props) {
+    const { label, value, min, max } = props, [text, setText] = React.useState(null); // text: while typing
+    const go = (x) => { const v = clamp(Math.round(Number(x)), min, max); if (isFinite(v) && v !== value) props.onChange(v); };
+    return h(
+      "div",
+      { className: "flex flex-col gap-1" },
+      h(
+        "div",
+        { className: "flex items-center justify-between gap-2 text-sm" },
+        label,
+        h(
+          "div",
+          { className: "flex items-center gap-2" },
+          h(Opt, { disabled: value <= min, onClick: () => go(value - 1) }, "-"),
+          h("input", {
+            type: "text",
+            inputMode: "numeric",
+            "aria-label": label + " in metres",
+            value: text == null ? String(value) : text,
+            style: { width: 56, textAlign: "right" },
+            className: "rounded border px-2 py-1 text-sm bg-transparent",
+            onFocus: (e) => (setText(String(value)), e.target.select && e.target.select()),
+            onChange: (e) => setText(e.target.value),
+            onBlur: () => { if (text != null && text.trim() !== "") go(text.replace(/[^0-9.]/g, "") || NaN); setText(null); },
+            onKeyDown: (e) => {
+              e.stopPropagation(); // typing must not trigger game shortcuts
+              if (e.key === "Enter") e.target.blur();
+            },
+          }),
+          "m",
+          h(Opt, { disabled: value >= max, onClick: () => go(value + 1) }, "+")
+        )
+      ),
+      UI.Slider
+        ? h(UI.Slider, { value: [value], min, max, step: 1, onValueChange: (a) => go(a[0]) })
+        : h("input", { type: "range", min, max, step: 1, value, onChange: (e) => go(e.target.value) })
+    );
+  }
   function BuildingEditor(props) {
     const { z, fp } = props, key = editKey(fp), ed = lotEdit(z, fp) || {};
     const H = lotH(z, fp);
@@ -6821,18 +7836,16 @@
     const options = towerMassing(fp.ring, H, 0, fp.lm, { form: "*" }).options || [];
     // a tower stays a tower and a mid- or low-rise stays one; neither goes past the zone's limits
     const tall = fp.height >= 45, at = lotCenter(lotRing(z, fp));
-    const hMax = tall ? Math.max(45, Math.floor(Math.min(MAX_BUILDING_M, z.maxHeight || Infinity, z.heightCap || Infinity, airAt(at)) / 5) * 5) : 44, hMin = tall ? 45 : 6, hStep = tall ? 5 : 1;
-    const [hv, setHv] = React.useState(Math.round(H));
-    const slideH = (x) => { const v = clamp(Math.round(Number(x) / hStep) * hStep, hMin, hMax); setHv(v); setBuildingEdit(z.id, key, { h: v }); };
+    const hMin = tall ? 45 : 6, hMax = tall ? Math.max(45, Math.floor(Math.min(MAX_BUILDING_M, z.maxHeight || Infinity, z.heightCap || Infinity, airAt(at)))) : 44;
+    const fr = ringFrame(lotRing(z, fp)), own = ringFrame(fp.ring), wNow = Math.round(fr.lu * 2), dNow = Math.round(fr.lv * 2);
     const step = (dir) => {
       if (!options.length) return;
       const i = options.indexOf(cur), n = options.length;
       setBuildingEdit(z.id, key, { form: options[i < 0 ? (dir > 0 ? 0 : n - 1) : (i + dir + n) % n] });
     };
     const pickAnother = () => (setDraw({ sel: null, moving: false, ghost: null }), refreshDrawLayer());
-    const ws = ed.ws || 1;
-    const [w, setW] = React.useState(Math.round(ws * 100));
-    const slide = (x) => { const v = clamp(Math.round(Number(x) / 5) * 5, 60, 200); setW(v); setBuildingEdit(z.id, key, { ws: v / 100 }); };
+    // one side changes, the other stays exactly as it is
+    const size = (w, d) => setBuildingEdit(z.id, key, { wd: [w == null ? fr.lu * 2 : w, d == null ? fr.lv * 2 : d].map((x) => Math.round(x * 100) / 100) });
     if (ed.gone)
       return h(
         "div",
@@ -6854,21 +7867,17 @@
       Small(z.name + (fp.lm ? ", the signature tower" : "")),
       Label("Design: " + formName(cur) + (options.length ? " (" + (options.indexOf(cur) + 1 || "-") + " of " + options.length + ")" : "")),
       h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: !options.length, onClick: () => step(-1) }, "Previous"), h(Opt, { disabled: !options.length, onClick: () => step(1) }, "Next")),
-      Label("Width: " + w + "%"),
-      UI.Slider
-        ? h(UI.Slider, { value: [w], min: 60, max: 200, step: 5, onValueChange: (a) => slide(a[0]) })
-        : h("input", { type: "range", min: 60, max: 200, step: 5, value: w, onChange: (e) => slide(e.target.value) }),
-      w > 100 ? Small("A wider building can overlap its neighbours and the street.") : null,
-      Label("Height: " + hv + " m"),
-      UI.Slider
-        ? h(UI.Slider, { value: [hv], min: hMin, max: hMax, step: hStep, onValueChange: (a) => slideH(a[0]) })
-        : h("input", { type: "range", min: hMin, max: hMax, step: hStep, value: hv, onChange: (e) => slideH(e.target.value) }),
+      h(SizeField, { label: "Width", value: wNow, min: SIDE_MIN_M, max: SIDE_MAX_M, onChange: (v) => size(v, null) }),
+      h(SizeField, { label: "Depth", value: dNow, min: SIDE_MIN_M, max: SIDE_MAX_M, onChange: (v) => size(null, v) }),
+      h(SizeField, { label: "Height", value: Math.round(H), min: hMin, max: hMax, onChange: (v) => setBuildingEdit(z.id, key, { h: v }) }),
+      Small("Type a size in metres, or use the sliders. " + (tall ? "Height goes up to " + hMax + " m here." : "Mid- and low-rises go up to 44 m.")),
+      wNow > own.lu * 2 + 1 || dNow > own.lv * 2 + 1 ? Small("Bigger than its lot (" + Math.round(own.lu * 2) + " x " + Math.round(own.lv * 2) + " m), it can overlap its neighbours and the street.") : null,
       h("div", { className: "grid grid-cols-2 gap-2" },
         h(Opt, { onClick: () => (setDraw({ moving: true, ghost: null, hover: null }), refreshDrawLayer()) }, "Move"),
         h(Opt, { onClick: () => setBuildingEdit(z.id, key, { gone: true }) }, "Remove")),
       Small("Edits change what you see, not how many people the zone holds. They stay when the zone is laid out again or merged."),
       h("div", { className: "grid grid-cols-2 gap-2" },
-        h(Opt, { disabled: !ed.form && !ed.ws && !ed.h && !ed.mv, onClick: () => (setW(100), setHv(Math.round(fp.height)), setBuildingEdit(z.id, key, { form: null, ws: 1, h: null, mv: null })) }, "Reset"),
+        h(Opt, { disabled: !ed.form && !ed.ws && !ed.wd && !ed.h && !ed.mv, onClick: () => setBuildingEdit(z.id, key, { form: null, ws: 1, h: null, mv: null }) }, "Reset"),
         h(Opt, { onClick: pickAnother }, "Pick Another")),
       h(Opt, { active: true, onClick: cancelDrawing }, "Done")
     );
@@ -6961,11 +7970,32 @@
           h(Opt, { active: true, disabled: !state.ready, onClick: () => startProtect(null) }, "Protect Areas" + (cityList("protected").length ? " (" + cityList("protected").length + ")" : ""))
         ),
         h(OnOff, { label: "Show TOD on the map", value: state.settings.showOverlay, onChange: (v) => setSetting("showOverlay", v) }),
+        h(OnOff, { label: "Hide transit lines behind buildings", value: state.settings.linesBehind !== false, onChange: (v) => setSetting("linesBehind", v) }),
         state.settings.showOverlay && runways.list && runways.list.length ? h(OnOff, { label: "Show airport height limits", value: !!state.settings.showAirport, onChange: (v) => setSetting("showAirport", v) }) : null,
         airShown() ? h(AirLegend) : null,
+        state.ledger && liveZones(state.ledger).length ? h(Opt, { disabled: !state.ready, onClick: startPickShape }, "Edit a Zone's Outline") : null,
         state.ledger && liveZones(state.ledger).length ? h(Opt, { disabled: !state.ready, onClick: startPickBuilding }, "Edit a Building") : null,
         state.ledger && (liveZones(state.ledger).length || (state.ledger.protected || []).length) ? h(Opt, { disabled: !state.ready, onClick: startPickDelete }, "Delete a Zone or Protected Area") : null
       );
+    if (d.phase === "pickShape") return h("div", { className: "flex flex-col gap-2" }, Small("Click the zone you want to expand or reshape."), h(Opt, { onClick: cancelDrawing }, "Cancel"));
+    if (d.phase === "reshape") {
+      const z = activeZone(state.ledger, d.zoneId), i = d.info, ha = (m2) => (m2 / 10000).toFixed(1) + " ha";
+      if (!z) return h(Opt, { onClick: cancelDrawing }, "Cancel");
+      const ok = !!i && !i.error;
+      return h(
+        "div",
+        { className: "flex flex-col gap-2" },
+        h("p", { className: "text-sm" }, "Edit Outline: " + z.name),
+        Steps(["Drag a corner to move it.", "Drag the dot in the middle of a side to add a corner.", "Right-click a corner to remove it.", "Drag anywhere else to move the map."]),
+        !i ? Small("Room for " + fmt(z.capacity) + " people now.") : i.error ? Small(i.error) : Small("Room for " + fmt(i.capacity) + " people" + (i.capacity !== z.capacity ? ", " + (i.capacity > z.capacity ? "up" : "down") + " from " + fmt(z.capacity) : ", as now") + ". Adds " + ha(i.added) + ", gives up " + ha(i.removed) + "."),
+        ok && i.added > 5000 && i.capacity < z.capacity * 1.03 && i.removed < i.added / 4 ? Small("The added land brings little or no room: the zone is near the most its density allows here, or the land is far from a station.") : null,
+        ok && i.gone ? Small(i.gone + (i.gone === 1 ? " building is" : " buildings are") + " outside the new outline and will go" + (i.edited ? ", " + i.edited + " of them edited by you" : "") + ". Nobody has to leave: people move within the zone.") : null,
+        ok ? Small((zoneBuiltNow(z, nowT()) > 0 ? "Other buildings stay as they are. " : "") + (i.added > 1000 ? "New ones go up on the added land " + (z.model === "build" ? "as construction goes on." : zoneBuiltNow(z, nowT()) > 0 && !zoneDone(z, nowT()) ? "as the zone fills." : "after " + permitDays(z) + " days of permits.") : "") + (i.refund > 0 ? " You get " + money(i.refund) + " back for space not built yet." : "")) : null,
+        airShown() ? h(AirLegend) : null,
+        h(Opt, { active: true, disabled: !ok, onClick: saveShape }, "Save Outline" + (ok && i.cost > 0 ? " (" + money(i.cost) + ")" : "")),
+        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: !(d.past || []).length, onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Cancel"))
+      );
+    }
     if (d.phase === "pickBuilding") {
       const sb = selectedBuilding();
       if (!sb) return h("div", { className: "flex flex-col gap-2" }, Small("Click one of the mod's buildings on the map to change its design or size, move it, or remove it. Removed ones show as grey outlines; click one to bring it back."), h(Opt, { onClick: cancelDrawing }, "Done"));
@@ -6998,18 +8028,20 @@
         { className: "flex flex-col gap-2" },
         h("p", { className: "text-sm" }, "Draw Streets"),
         d.erase
-          ? Steps(["Click a street to remove it: one of yours, one the mod added, or a block of the city's own inside a zone.", "Click a removed one (thin pink line) to bring it back.", "Then draw new streets in their place."])
+          ? Steps(d.boxOn ? ["Drag a box on the map. Every street with at least half its length inside is removed, except freeways.", "Clicking a street still works. Scroll to zoom.", "To move the map, turn the box off."] : ["Click a street to remove it: one of yours, one the mod added, or a block of the city's own, anywhere on the map.", "Click a removed one (thin pink line) to bring it back.", "Then draw new streets in their place."])
           : Steps(["Click to lay out a street, anywhere on the map.", "Double-click to end it and start another.", "Right-click or Backspace removes the last point."]),
         Small(d.lines.length + " street" + (d.lines.length === 1 ? "" : "s") + (d.verts.length ? ", drawing one with " + d.verts.length + " points" : "") + ((d.closed || []).length ? ", " + d.closed.length + " existing removed" : "") + ". Only buildings along streets you change are affected when you save."),
         h(OnOff, { label: "Auto grid", value: autoStreetsOn(), onChange: (v) => setSetting("autoStreets", v) }),
         Small(autoStreetsOn() ? "Open land in zones that your streets don't reach gets a generated grid." : "Zones laid out from now on only get the streets you draw."),
         h(Opt, { active: true, onClick: saveStreets }, "Save Streets"),
         h("div", { className: "grid grid-cols-2 gap-2" },
-          h(Opt, { active: !!d.erase, disabled: !d.lines.length && !d.erase && !roads.index, onClick: () => (finishStreet(), setDraw({ erase: !d.erase, hoverLine: -1, hoverRoad: null, hover: null }), refreshDrawLayer()) }, d.erase ? "Done Erasing" : "Erase Streets"),
-          h(Opt, { disabled: d.erase || d.verts.length < 2, onClick: finishStreet }, "End Street")),
-        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: d.erase || (!d.verts.length && !d.lines.length), onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Cancel")),
-        d.lines.length ? h(Opt, { onClick: () => setDraw({ lines: [], verts: [] }) }, "Remove My Streets") : null,
-        (d.closed || []).length ? h(Opt, { onClick: () => (setDraw({ closed: [] }), refreshMap(true)) }, "Bring Back Removed Streets") : null
+          h(Opt, { active: !!d.erase, disabled: !d.lines.length && !d.erase && !roads.index, onClick: () => (finishStreet(), setDraw({ erase: !d.erase, boxOn: false, box: null, past: null, hoverLine: -1, hoverRoad: null, hover: null }), refreshDrawLayer()) }, d.erase ? "Done Erasing" : "Erase Streets"),
+          d.erase
+            ? h(Opt, { active: !!d.boxOn, onClick: () => setDraw({ boxOn: !d.boxOn, box: null, hoverLine: -1, hoverRoad: null }) }, d.boxOn ? "Box On" : "Drag a Box")
+            : h(Opt, { disabled: d.verts.length < 2, onClick: finishStreet }, "End Street")),
+        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: d.erase ? !(d.past || []).length : !d.verts.length && !d.lines.length, onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Cancel")),
+        d.lines.length ? h(Opt, { onClick: () => setDraw({ lines: [], verts: [], past: erasePast() }) }, "Remove My Streets") : null,
+        (d.closed || []).length ? h(Opt, { onClick: () => (setDraw({ closed: [], past: erasePast() }), refreshMap(true)) }, "Bring Back Removed Streets") : null
       );
     }
     if (d.phase === "protect") {
@@ -7216,6 +8248,7 @@
             })
           )
         : null,
+      h(Opt, { disabled: state.draw.phase !== "idle", onClick: () => startReshape(z.id) }, "Edit Outline"),
       h(
         "div",
         { className: "grid grid-cols-2 gap-2" },
@@ -7548,17 +8581,26 @@
           if (!map.getLayer(LYR.buildings) || !map.getSource(SRC.zones)) {
             layersFresh = false;
             refreshMap(true);
-          } else applyColors(); // the game's palette may have changed
+          } else {
+            applyColors(); // the game's palette may have changed
+            safe(hideNames);
+          }
         }));
         map.on("click", guard("click", onMapClick));
         map.on("moveend", guard("moveend", () => {
           scheduleScan();
+          setTimeout(guard("ground", readGround), 700); // once the tiles are in
           if (airShown()) refreshAir();
         }));
         map.on("pitch", guard("pitch", syncPitch));
         map.on("styledata", () => setTimeout(guard("shadows", keepAboveShadows), 0)); // shadows can be switched on later
+        let roadsT = null; // the game adds its roads after us on load, and again when it redraws them
+        map.on("styledata", () => { if (!roadsT) roadsT = setTimeout(guard("roads", () => { roadsT = null; keepAboveRoads(); safe(syncRoads3d); safe(hookLines); safe(hideNames); }), 0); });
+        map.on("render", watchBeds);
         map.on("dblclick", guard("dblclick", onMapDblClick));
         map.on("mousemove", guard("mousemove", onMapMove));
+        map.on("mousedown", guard("mousedown", startBox));
+        map.on("mousedown", guard("mousedown", startGrab));
         map.on("contextmenu", guard("contextmenu", onMapContextMenu));
       } catch (e) {
         /* ignore */
@@ -7578,7 +8620,7 @@
   window.addEventListener("beforeunload", guard("quit", () => saveTimer && saveLedger()));
   window.addEventListener("keydown", guard("keys", (e) => {
     if (e.key === "Escape" && state.draw.phase !== "idle") cancelDrawing();
-    else if ((state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect") && !/input|textarea|select/i.test((e.target && e.target.tagName) || "") && (e.key === "Backspace" || e.key === "Delete" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z"))) {
+    else if ((state.draw.phase === "shape" || state.draw.phase === "reshape" || state.draw.phase === "streets" || state.draw.phase === "protect") && !/input|textarea|select/i.test((e.target && e.target.tagName) || "") && (e.key === "Backspace" || e.key === "Delete" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z"))) {
       e.preventDefault();
       e.stopPropagation();
       undoPoint();
@@ -7607,7 +8649,7 @@
   }));
 
   // internals for the automated tests (only when the test harness asks for them)
-  if (DEV || window.__TOD_TEST__) window.__TOD = { gridOf, cityBlockAt, closedData, roadsInPolygon, roundInfo, startRound, lotStages, tellRounds, runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves, pickAt, deleteProtected, lineAt, crownZone, densityAllowed, hubOf, zoneShare, costPerPerson, autoStreetsOn, renameZone, buildingColors, roadColorNow, applyColors, buildingAt, setBuildingEdit, startPickBuilding, selectedBuilding, lotEdit, lotRing, editKey, buildingsData, scaleRing, remapEdits, lotH, moveBuilding, lotGone, lotCenter, editableLots, rentLog, rentSince, rentForRange, lastDay, zoneRentDay, rentRate, joinOutlines, pointInPolygon, waterOver, isWater, lotInWater, checkWater, mergeSkip, outlinesOf, zonesData, operatingStations, fillZone, zoneFootprints, indexRoads, openLists, fillZones, reflowZone, stampEdits, pinnedLots };
+  if (DEV || window.__TOD_TEST__) window.__TOD = { hookLines, linesBehind, flat, syncRoads3d, SOURCE_DATA, relimitTowers, lotOv, ringFrame, constructionMassing, reshapeInfo, reshapeZone, startReshape, handleAt, standingBuildings, zoneFootprints, lotStages, trackBeds, offTracks, meetRoads, streetsData, keepAboveRoads, goneNames, hideNames, litColor, blocksNear, startBox, moveBox, endBox, readGround, ground, gridOf, cityBlockAt, closedData, roadsInPolygon, roundInfo, startRound, lotStages, tellRounds, runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves, pickAt, deleteProtected, lineAt, crownZone, densityAllowed, hubOf, zoneShare, costPerPerson, autoStreetsOn, renameZone, buildingColors, roadColorNow, applyColors, buildingAt, setBuildingEdit, startPickBuilding, selectedBuilding, lotEdit, lotRing, editKey, buildingsData, scaleRing, remapEdits, lotH, moveBuilding, lotGone, lotCenter, editableLots, rentLog, rentSince, rentForRange, lastDay, zoneRentDay, rentRate, joinOutlines, pointInPolygon, waterOver, isWater, lotInWater, checkWater, mergeSkip, outlinesOf, zonesData, operatingStations, fillZone, zoneFootprints, indexRoads, openLists, fillZones, reflowZone, stampEdits, pinnedLots };
   // @dev-start
   Object.assign(window.__TOD, { completeZone, wipeTod });
   // @dev-end
