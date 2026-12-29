@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.9";
+  const MOD_VERSION = "1.0.10";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag
@@ -6909,7 +6909,8 @@
         const open = z.model === "build" || zoneBuiltNow(z, t) > 0 ? 1 : 0; // planned streets are faint until work starts
         for (const l of z.streets || []) put(l, open);
       }
-    if (L && state.draw.phase !== "streets") for (const x of L.userStreets || []) put(x.pts, 0);
+    if (L && state.draw.phase !== "streets") for (const x of L.userStreets || []) put(x.pts, 1); // the player's own are there as soon as they are saved
+    features.sort((a, b) => a.properties.open - b.properties.open); // faint ones first, so they never cover a finished street
     return { type: "FeatureCollection", features };
   }
   function drawData() {
