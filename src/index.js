@@ -35,7 +35,7 @@
     return;
   }
 
-  const MOD_VERSION = "1.0.8";
+  const MOD_VERSION = "1.0.9";
   // The build script sets this to false for the Release build and removes every
   // dev-only block (see scripts/build.js), so the testing tools never ship to players.
   const DEV = true; // @build-flag
@@ -899,7 +899,7 @@
       c.day = day;
       c.rates.clear();
     }
-    const center = z.center || centroid(z.polygon), lines = clamp(Math.round(z.lines) || 1, 1, 4);
+    const center = z.center || centroid(z.polygon), lines = clamp(Math.round(linesNow(z)) || 1, 1, 4);
     const key = center[0].toFixed(5) + "," + center[1].toFixed(5);
     let area = c.rates.get(key);
     if (area === undefined) {
@@ -1052,6 +1052,95 @@
     }
     return shutSet;
   }
+  // ---- the game's construction checks
+  // Tracks are checked against an index of the city's roads and one of its buildings. Neither is changed: what the
+  // player removed is left out of the answers, so bringing it back works at any time.
+  const openRoads = new WeakMap(); // road -> { shut, items: what is left of it, or null when all of it is }
+  function openParts(item, shut) {
+    const f = item && item.feature, g = f && f.geometry;
+    if (!g || g.type !== "LineString") return null;
+    const hit = openRoads.get(item);
+    if (hit && hit.shut === shut) return hit.items;
+    const pts = g.coordinates, runs = [];
+    let run = null, cut = false;
+    for (let i = 1; i < pts.length; i++) {
+      if (shut.has(roadKey(pts[i - 1], pts[i]))) (cut = true), (run = null);
+      else if (run) run.push(pts[i]);
+      else runs.push((run = [pts[i - 1], pts[i]]));
+    }
+    const items = !cut ? null : runs.map((c) => { const [minX, minY, maxX, maxY] = ringBox(c); return { ...item, minX, minY, maxX, maxY, feature: { ...f, bbox: undefined, geometry: { type: "LineString", coordinates: c } } }; });
+    openRoads.set(item, { shut, items });
+    return items;
+  }
+  function hookRoads(index) {
+    if (index.search.tod) return;
+    const own = index.search, fn = function (box) {
+      const all = own.call(this, box), shut = safe(closedKeys, null);
+      if (!shut || !shut.size) return all;
+      return safe(() => all.flatMap((it) => { const left = openParts(it, shut); return left ? left.filter((x) => x.maxX >= box.minX && x.minX <= box.maxX && x.maxY >= box.minY && x.minY <= box.maxY) : [it]; }), all);
+    };
+    fn.tod = own;
+    index.search = fn;
+  }
+  function hookBuildings(det) {
+    if (det.forEachBuildingInCell.tod) return;
+    const own = det.forEachBuildingInCell;
+    let seen = new Map(), of = null;
+    const fn = function (col, row, cb) {
+      const gone = wipedSet();
+      if (!gone.size) return own.call(this, col, row, cb);
+      if (of !== gone) (of = gone), (seen = new Map());
+      return own.call(this, col, row, (i) => {
+        if (!seen.has(i)) seen.set(i, safe(() => { const b = det.getBuilding(i); return (b.osmIds || []).some((id) => gone.has(String(id))); }, false));
+        return seen.get(i) ? undefined : cb(i);
+      });
+    };
+    fn.tod = own;
+    det.forEachBuildingInCell = fn;
+  }
+  const isRoadIndex = (v) => {
+    if (!v || typeof v !== "object" || typeof v.search !== "function" || !v.data || !Array.isArray(v.data.children)) return false;
+    let n = v.data;
+    while (n && !n.leaf) n = n.children && n.children[0];
+    const it = n && n.children[0];
+    return !!(it && it.feature && it.feature.geometry);
+  };
+  const isBuildingIndex = (v) => !!v && typeof v === "object" && typeof v.forEachBuildingInCell === "function" && typeof v.getBuilding === "function";
+  // Both are held by the component the map lives in. Loading another city replaces them, so this is called again
+  // while the pointer is on the map.
+  function hookWorld() {
+    const map = getMap(), found = { roads: 0, buildings: 0 };
+    let el = map && safe(() => map.getContainer(), null), key = null;
+    while (el && !(key = Object.keys(el).find((k) => /^__react(Fiber|InternalInstance)\$/.test(k)))) el = el.parentElement;
+    if (!el) return found;
+    const look = (f) => {
+      for (let h = f && f.memoizedState, n = 0; h && typeof h === "object" && "next" in h && n < 500; h = h.next, n++) {
+        const v = h.memoizedState;
+        if (isRoadIndex(v)) hookRoads(v), found.roads++;
+        else if (isBuildingIndex(v)) hookBuildings(v), found.buildings++;
+      }
+    };
+    for (let f = el[key]; f; f = f.return) look(f), look(f.alternate);
+    return found;
+  }
+  let worldT = 0;
+  function hookWorldSoon() {
+    if (Date.now() - worldT < 1000 || !(cityList("closedRoads").length || cityList("wiped").length)) return;
+    worldT = Date.now();
+    const found = safe(hookWorld, null);
+    // @dev-start
+    if (found && !hookWorld.told) (hookWorld.told = true), console.log(TAG + " construction checks found: " + found.roads + " road, " + found.buildings + " building");
+    // @dev-end
+  }
+  // City buildings the player wiped: L.wiped [{ id, t }], by the id both the map and the game's checks use
+  let wipedOf = null, wiped = new Set(), wipeVer = 0;
+  function wipedSet() {
+    const list = cityList("wiped");
+    if (list !== wipedOf && (list.length || wiped.size)) (wiped = new Set(list.map((x) => String(x.id)))), wipeVer++;
+    wipedOf = list;
+    return wiped;
+  }
+
   const sameSpot = (p, q) => p[0] === q[0] && p[1] === q[1];
   const roadsAt = (q) => { // the city's road pieces that end at this point
     const out = new Set(), e = 1e-7;
@@ -1574,6 +1663,7 @@
         if (!n) return e && !e.gone && lost.push(fp), null;
         const nf = { ring: ringOf(n), height: fp.height, ov: Object.assign({ w: o.hu }, fp.ov) };
         if (!nf.ov.seed) nf.ov.seed = hashRing(fp.ring);
+        if (e && e.wd) nf.ov.fit = 1;
         if (fp.lm) nf.lm = fp.lm;
         for (const k of ["wi", "h0", "h1", "s0"]) if (fp[k] != null) nf[k] = fp[k];
         if (e) {
@@ -2306,7 +2396,36 @@
   }
   // designs with their own roofs (pitched, mansard, sawtooth...) get no rooftop plant box
   const NO_ROOF_BOX = new Set(["townhomes", "pavilion", "gable", "hip", "duplex", "canal", "cottages", "sawtooth", "mansard", "mansardrow", "porchrow", "turret", "chamfered", "brownstone", "tripledecker", "livework"]);
+  // How much of its lot a building covers, in footprint units: [u0, u1, v0, v1]
+  function partsBox(f, parts) {
+    const det = f.u[0] * f.v[1] - f.u[1] * f.v[0], box = [Infinity, -Infinity, Infinity, -Infinity];
+    const uv = (q) => { const x = q[0] - f.c[0], y = q[1] - f.c[1]; return [(x * f.v[1] - y * f.v[0]) / det, (y * f.u[0] - x * f.u[1]) / det]; };
+    for (const p of parts) for (const q of p.ring) {
+      const [a, b] = uv(q);
+      (box[0] = Math.min(box[0], a)), (box[1] = Math.max(box[1], a)), (box[2] = Math.min(box[2], b)), (box[3] = Math.max(box[3], b));
+    }
+    return { box, uv };
+  }
+  // the size it is drawn at, [width, depth] in metres
+  function drawnSize(ring, parts) {
+    const f = ringFrame(ring), b = partsBox(f, parts).box;
+    return [(b[1] - b[0]) * f.lu, (b[3] - b[2]) * f.lv];
+  }
+  // A size the player set is the size of the building itself, whatever its design would leave free around it.
+  const sizedOv = (ov) => !!(ov && (ov.wd || ov.fit));
   function towerMassing(ring, H, depth = 0, lm = false, ov = null) {
+    const parts = massingParts(ring, H, depth, lm, ov);
+    if (depth || !sizedOv(ov) || !parts.length) return parts;
+    const f = ringFrame(editRing(ring, ov)), { box: [u0, u1, v0, v1], uv } = partsBox(f, parts);
+    if (!(u1 - u0 > 0.01 && v1 - v0 > 0.01)) return parts;
+    const fit = (q) => { const [a, b] = uv(q); return fpt(f, (2 * (a - u0)) / (u1 - u0) - 1, (2 * (b - v0)) / (v1 - v0) - 1); };
+    for (const p of parts) {
+      p.ring = p.ring.map(fit);
+      if (p.holes) p.holes = p.holes.map((o) => o.map(fit));
+    }
+    return parts;
+  }
+  function massingParts(ring, H, depth, lm, ov) {
     // ov: the player's edits to this building (see z.edits); seed keeps a building's look when its lot changed
     let seed = ov && ov.seed && !depth ? ov.seed : hashRing(ring);
     if (!depth) ring = editRing(ring, ov);
@@ -2902,7 +3021,7 @@
       const half = Math.max(16, H / 10);
       (hu0 = Math.min(0.97, (half * (f.lu > f.lv * 1.3 ? 2.4 : 1)) / f.lu)), (hv0 = Math.min(0.97, half / f.lv)), (cu = 0), (cv = 0);
     }
-    const HU = hu0 * f.lu, HV = hv0 * f.lv, R = Math.min(HU, HV); // the same in metres
+    let HU = hu0 * f.lu, HV = hv0 * f.lv, R = Math.min(HU, HV); // the same in metres
     // most towers are plain boxes in a few modern variants; the unusual shapes are rare
     let form = chooseForm([
       ["glassbox", 14], ["slab", 8], ["point", 8], ["stepped", 6], ["crownbox", 6], ["banded", 6], ["finned", 5], ["twotone", 5], ["annex", 4], ["frame", 4],
@@ -2924,6 +3043,11 @@
       ["hourglass", H > 80 ? 0.4 : 0], ["arch", H > 90 && f.lu > 24 ? 0.35 : 0], ["shard", H > 90 ? 0.4 : 0], ["diamond", 0.4], ["stackround", H > 60 ? 0.4 : 0], ["splay", H > 80 ? 0.4 : 0],
     ]);
     if (lm) form = chooseForm([["spikecrown", 1.5], ["crowntaper", 1], ["prism", 1], ["pinnacles", 1], ["splitslab", HU > HV * 1.25 ? 2.5 : 0.4], ["bandedround", 1], ["fincrown", 1], ["ledges", 1], ["pinstripe", 1], ["cluster", 1], ["softsteps", 1], ["gridframe", 1], ["stonecore", 1], ["offsetpair", 1], ["skygardens", 1], ["bevel", 1], ["stonepiers", 1], ["nudgestack", 1], ["glasslantern", 1], ["wrapcorner", 1], ["cornersteps", 1]]);
+    if (!depth && sizedOv(ov)) {
+      // the player's size: the design is picked as before, then drawn as big as the lot
+      (hu0 = hv0 = hasPod ? fill : 0.97), (cu = cv = 0);
+      (HU = hu0 * f.lu), (HV = hv0 * f.lv), (R = Math.min(HU, HV));
+    }
     const top = H;
     const crown = (rg, t, k = PART.dark) => add(rg, t, t + 1.2 + r() * 2.5, k);
     // supertall helpers: shapes in metres round the tower's centre, smooth tapers in thin slices,
@@ -4025,7 +4149,7 @@
     const add = (fp) => {
       if (lotGone(z, fp)) return;
       const o = lotOv(z, fp) || {}, seed = o.seed || (o.ws || o.wd || o.mv ? hashRing(fp.ring) : 0);
-      out.push({ ring: lotRing(z, fp), height: lotH(z, fp), lm: fp.lm, ov: o.form || seed || o.w ? Object.assign({}, o.form ? { form: o.form } : null, seed ? { seed } : null, o.w ? { w: o.w } : null) : null });
+      out.push({ ring: lotRing(z, fp), height: lotH(z, fp), lm: fp.lm, ov: o.form || seed || o.w ? Object.assign({}, o.form ? { form: o.form } : null, seed ? { seed } : null, o.w ? { w: o.w } : null, sizedOv(o) ? { fit: 1 } : null) : null });
     };
     standingLegacy(z, t).forEach(add);
     const stage = lotStages(z, t);
@@ -4455,6 +4579,7 @@
     L.userStreets = L.userStreets.filter((x) => !later(x));
     if (L.closedRoads) L.closedRoads = L.closedRoads.filter((x) => !later(x));
     L.protected = L.protected.filter((x) => !(x.t > t + 1));
+    if (L.wiped) L.wiped = L.wiped.filter((x) => !later(x));
     state.ledger = L;
 
     const demand = safe(() => api.gameState.getDemandData(), null);
@@ -4603,7 +4728,7 @@
     const s = state.settings;
     const rate = Math.min(TUNING.MAX_CYCLE_RATE, TUNING.WEEKLY_RATE * (PACE[s.pace] || 1) * gamePace() * (s.cycleDays / 7));
     const todStations = new Set();
-    for (const z of liveZones(state.ledger)) for (const id of z.stationIds || [z.stationId]) todStations.add(id);
+    for (const z of liveZones(state.ledger)) for (const id of stopsNow(z)) todStations.add(id);
     const plans = [];
     for (const site of live) {
       const age = (t - site.openedT) / DAY;
@@ -4831,12 +4956,12 @@
       const dtDays = Math.max(0, (t - (z.lastT || z.createdT)) / DAY);
       z.lastT = t;
       let rider = 0;
-      for (const sid of z.stationIds || [z.stationId]) rider += stationRidership(sid);
+      for (const sid of stopsNow(z)) rider += stationRidership(sid);
       // construction
       if (z.model === "build") z.built = hkBuilt(z, t);
       else if ((t - (z.planT || z.createdT)) / DAY >= permitDays(z) && z.built < z.capacity) {
         const growthFactor = clamp(0.6 + 0.2 * s.cityGrowth, 0.6, 1.4);
-        const market = ridershipFactor(rider) * growthFactor * hubOf(z.lines).pace;
+        const market = ridershipFactor(rider) * growthFactor * hubOf(linesNow(z)).pace;
         // a couple of groups' worth of empty space is just the next tenants on their way: ignore it,
         // or a small zone could never lease its first group and stall
         const empty = z.built > 0 ? Math.max(0, z.built - (z.occR + z.occJ) - 2 * TUNING.POP_CHUNK) / z.built : 0;
@@ -4854,9 +4979,9 @@
       }
       // move-ins
       const vacant = z.built - (z.occR + z.occJ);
-      const weak = (z.lines || 1) <= 1 && z.density === "high" ? 0.6 : 1; // towers far from a hub fill slower
+      const weak = linesNow(z) <= 1 && z.density === "high" ? 0.6 : 1; // towers far from a hub fill slower
       // how fast space leases depends on the station: riders and how many lines meet there
-      z.leaseF = clamp(ridershipFactor(rider) * hubOf(z.lines).pace * weak, 0.4, 2);
+      z.leaseF = clamp(ridershipFactor(rider) * hubOf(linesNow(z)).pace * weak, 0.4, 2);
       const fill = vacant > 0 ? vacant * (opts.unlimited ? 1 : Math.min(1, TUNING.LEASE_WEEKLY * (z.model === "build" ? TUNING.LEASE_FUNDED : 1) * z.leaseF * gamePace() * (dtDays / 7))) + (z.carry || 0) : 0;
       let n = Math.floor(Math.min(fill, Math.max(0, vacant)) / TUNING.POP_CHUNK);
       z.carry = Math.max(0, fill - n * TUNING.POP_CHUNK);
@@ -5289,7 +5414,7 @@
       cost = z.areaM2 * TUNING.REZONE_FEE_PER_M2 * dk * 0.75 * (z.wave ? 0.5 : 1) * Math.min(1, days / permitDays(z)); // a new round costs half the fee
       label = isDistrict(z) ? "Expedite Master Plan" : "Expedite Permits";
     } else {
-      const pulled = (z.capacity - (z.built || 0)) * Math.min(0.5, TUNING.US_WEEKLY_RATE * (ACCEL_DAYS / 7) * hubOf(z.lines).pace);
+      const pulled = (z.capacity - (z.built || 0)) * Math.min(0.5, TUNING.US_WEEKLY_RATE * (ACCEL_DAYS / 7) * hubOf(linesNow(z)).pace);
       cost = pulled * costPerPerson(z.density, z.lines || 1) * 0.15;
       label = "Developer Incentives";
     }
@@ -5426,7 +5551,7 @@
       const c = (carried["m" + nCarried++] = Object.assign({}, e));
       if (!e.lot || e.gone) continue;
       // it keeps its exact place and size in the District
-      c.lot = { ring: editRing(e.lot.ring, e).map(round6), height: e.h || e.lot.height, lm: e.lot.lm, ov: Object.assign({ seed: hashRing(e.lot.ring) }, e.lot.ov) };
+      c.lot = { ring: editRing(e.lot.ring, e).map(round6), height: e.h || e.lot.height, lm: e.lot.lm, ov: Object.assign({ seed: hashRing(e.lot.ring) }, e.lot.ov, e.wd ? { fit: 1 } : null) };
       c.at = round6(lotCenter(c.lot.ring));
       delete c.mv;
       delete c.ws;
@@ -5507,6 +5632,20 @@
     if (now - sigAt > 1000 || !sigWas) (sigAt = now), (sigWas = String(hashStr(zoneStationsAll().map((x) => x.id + ":" + (x.routeIds || []).join(",")).sort().join("|"))));
     return sigWas;
   }
+  // The stops and lines a zone reaches right now. z.lines and z.stationIds are the ones its room was planned
+  // with: they set its size and prices until the next round, while growth and rent follow the live ones.
+  const reachCache = new Map();
+  function zoneReach(z) {
+    const sig = stationSig(), hit = reachCache.get(z.id);
+    if (hit && hit.sig === sig && hit.polygon === z.polygon && hit.water === z.water) return hit.an;
+    const an = analyzeArea(z.polygon, { joined: !!z.parts, water: z.waterSure ? z.water || [] : null });
+    reachCache.set(z.id, { sig, polygon: z.polygon, water: z.water, an });
+    return an;
+  }
+  const isZone = (z) => !!(z && z.id && state.ledger && state.ledger.zones[z.id] === z);
+  // never fewer than planned, so a line that is being rebuilt doesn't stall the zone
+  const linesNow = (z) => Math.max(z.lines || 1, isZone(z) ? zoneReach(z).lines : 0);
+  const stopsNow = (z) => [...new Set((z.stationIds || [z.stationId]).concat(zoneReach(z).stationIds))];
   const ROUND_PER_STOP = 0.1, ROUND_PER_LINE = 0.15; // the least a new stop or line adds
   const ROUND_MAX = 2, RISE_MAX = 3; // one round at most doubles a zone, all of them together triple it
   const roundCache = new Map();
@@ -5519,7 +5658,7 @@
     const hit = roundCache.get(z.id);
     if (hit && hit.key === key) return hit.info;
     let info = null;
-    const an = analyzeArea(z.polygon, { joined: !!z.parts, water: z.waterSure ? z.water || [] : null });
+    const an = zoneReach(z);
     const seen = z.seen || { stops: (z.stationIds || [z.stationId]).length, lines: z.lines || 1 };
     const stops = Math.max(0, an.stationIds.length - seen.stops), lines = Math.max(0, an.lines - seen.lines);
     if (stops || lines) {
@@ -5837,7 +5976,7 @@
     }
     const map = getMap();
     if (map) {
-      const drawing = state.draw.phase === "pickDelete" || state.draw.phase === "pickBuilding" || state.draw.phase === "pickShape" || state.draw.phase === "station" || state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect";
+      const drawing = state.draw.phase === "pickDelete" || state.draw.phase === "pickBuilding" || state.draw.phase === "wipe" || state.draw.phase === "pickShape" || state.draw.phase === "station" || state.draw.phase === "shape" || state.draw.phase === "streets" || state.draw.phase === "protect";
       safe(() => (map.getCanvas().style.cursor = drawing ? "crosshair" : ""));
       safe(() => (drawing || state.draw.phase === "reshape" ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable()));
     }
@@ -6119,6 +6258,10 @@
       setDraw({ sel: b, moving: false, ghost: null });
       return refreshDrawLayer();
     }
+    if (d.phase === "wipe") {
+      if (!e || !e.lngLat || (d.boxT && Date.now() - d.boxT < 250)) return; // the end of a box
+      return wipe(wipeHits(null, [e.lngLat.lng, e.lngLat.lat]));
+    }
     if (d.phase === "pickDelete" && e && e.lngLat) {
       const id = pickAt([e.lngLat.lng, e.lngLat.lat]);
       if (!id) return notify("Click inside a zone or a protected area.");
@@ -6182,7 +6325,7 @@
   // Erasing with a box: drag over the map and every street with at least half its length inside goes.
   function startBox(e) {
     const d = state.draw;
-    if (d.phase !== "streets" || !d.erase || !d.boxOn || !e || !e.point || (e.originalEvent && e.originalEvent.button)) return;
+    if (!((d.phase === "streets" && d.erase) || d.phase === "wipe") || !d.boxOn || !e || !e.point || (e.originalEvent && e.originalEvent.button)) return;
     if (e.preventDefault) e.preventDefault(); // the map stays put
     d.box = { a: e.point, b: e.point, ring: null, hits: null };
     const up = () => (window.removeEventListener("mouseup", up), safe(endBox));
@@ -6196,6 +6339,7 @@
     const ring = [[a.x, a.y], [point.x, a.y], [point.x, point.y], [a.x, point.y]].map((q) => safe(() => map.unproject(q), null));
     if (ring.some((q) => !q)) return;
     d.box.ring = ring.map((q) => [q.lng, q.lat]);
+    if (d.phase === "wipe") return void (d.box.hits = wipeHits(d.box.ring));
     const [x0, y0, x1, y1] = ringBox(d.box.ring);
     const inside = (l) => {
       const b = ringBox(l);
@@ -6225,6 +6369,7 @@
     d.box = null;
     if (!box.ring) return refreshDrawLayer(); // no drag: the click that follows takes one street
     d.boxT = Date.now();
+    if (d.phase === "wipe") return wipe(box.hits);
     const { lines, grid, blocks } = box.hits || { lines: [], grid: [], blocks: [] };
     if ((box.hits && box.hits.many) || lines.length + grid.length + blocks.length > BOX_MAX) {
       refreshDrawLayer();
@@ -6242,6 +6387,88 @@
       past: erasePast(),
     });
     refreshMap(true);
+  }
+  // ---- wiping buildings: a box takes every building whose middle is inside, the mod's and the city's
+  const WIPE_MAX = 5000;
+  let cityB = { key: "", list: [] };
+  function cityBuildings() { // the city's buildings on screen, wiped ones included: { id, rings }
+    const map = getMap(), key = safe(() => { const c = map.getCenter(); return [c.lng, c.lat, map.getZoom(), map.getPitch(), map.getBearing()].join(); }, "");
+    if (key && cityB.key === key && Date.now() - cityB.at < 3000) return cityB.list;
+    const byId = new Map(), dup = new Set();
+    for (const f of safe(() => map.querySourceFeatures("general-tiles", { sourceLayer: "buildings" }), []) || []) {
+      const id = f.properties && f.properties.id, g = f.geometry;
+      if (id == null || !g) continue;
+      for (const pg of g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : []) {
+        const ring = pg[0], k = ring && id + ":" + ring.length + ":" + ring[0];
+        if (!ring || ring.length < 3 || dup.has(k)) continue;
+        dup.add(k);
+        (byId.get(id) || byId.set(id, { id, rings: [] }).get(id)).rings.push(ring);
+      }
+    }
+    for (const b of byId.values()) { const [x0, y0, x1, y1] = ringBox(b.rings.flat()); b.mid = [(x0 + x1) / 2, (y0 + y1) / 2]; }
+    cityB = { key, at: Date.now(), list: [...byId.values()] };
+    return cityB.list;
+  }
+  const lotsNow = () => liveZones(state.ledger).flatMap((z) => editableLots(z, nowT()).map((fp) => ({ z, fp, ring: lotRing(z, fp), gone: lotGone(z, fp) })));
+  // what a box (ring) or a click (loc) takes: { lots, city }. Bringing back, only removed ones count.
+  function wipeHits(ring, loc) {
+    const back = !!state.draw.back, gone = wipedSet(), hid = new Set((hiddenIds || []).map(String));
+    const lots = lotsNow().filter((l) => l.gone === back && (loc ? pointInPolygon(loc, l.ring) : pointInPolygon(lotCenter(l.ring), ring)));
+    const city = loc && lots.length ? [] : cityBuildings().filter((b) => gone.has(String(b.id)) === back && (loc ? b.rings.some((r) => pointInPolygon(loc, r)) : pointInPolygon(b.mid, ring)));
+    return { lots, city: city.filter((b) => back || !hid.has(String(b.id))) };
+  }
+  function wipe(hits) {
+    const L = state.ledger, back = !!state.draw.back;
+    if (!L || !hits) return refreshDrawLayer();
+    const n = hits.lots.length + hits.city.length;
+    if (!n) {
+      refreshDrawLayer();
+      return notify(back ? "No removed buildings there." : "No buildings there. If the map isn't showing any, zoom in.");
+    }
+    if (n > WIPE_MAX) {
+      refreshDrawLayer();
+      return notify("That box covers too many buildings (5,000 at most). Drag a smaller one.");
+    }
+    const past = (state.draw.past || []).concat([{ wiped: L.wiped, edits: new Map([...new Set(hits.lots.map((l) => l.z))].map((z) => [z.id, z.edits])) }]);
+    if (back) {
+      const ids = new Set(hits.city.map((b) => String(b.id)));
+      if (ids.size) L.wiped = cityList("wiped").filter((x) => !ids.has(String(x.id)));
+    } else {
+      // what stood where a wiped lot is now would come back into view: that goes as well
+      const boxes = hits.lots.map((l) => ({ ring: l.ring, b: ringBox(l.ring) }));
+      const on = (q) => boxes.some(({ ring, b }) => q[0] >= b[0] && q[0] <= b[2] && q[1] >= b[1] && q[1] <= b[3] && pointInPolygon(q, ring));
+      const had = wipedSet(), t = nowT(), add = new Map(hits.city.map((b) => [String(b.id), b.id]));
+      if (boxes.length) for (const b of cityBuildings()) if (!add.has(String(b.id)) && (on(b.mid) || b.rings.some((r) => r.some(on)))) add.set(String(b.id), b.id);
+      L.wiped = cityList("wiped").concat([...add].filter(([k]) => !had.has(k)).map(([, id]) => ({ id, t })));
+    }
+    for (const { z, fp } of hits.lots) editLot(z, editKey(fp), { gone: !back });
+    setDraw({ past, hover: null });
+    wipeDone();
+  }
+  function wipeDone() {
+    saveLedgerSoon();
+    emit();
+    refreshMap(true);
+    refreshDrawLayer();
+  }
+  function undoWipe() {
+    const L = state.ledger, past = state.draw.past || [], was = past[past.length - 1];
+    if (!was || !L) return;
+    L.wiped = was.wiped || [];
+    for (const [id, edits] of was.edits) {
+      const z = L.zones[id];
+      if (!z) continue;
+      if (edits) z.edits = edits;
+      else delete z.edits;
+      footprintsChanged(z);
+    }
+    setDraw({ past: past.slice(0, -1), hover: null });
+    wipeDone();
+  }
+  function startWipe() {
+    if (!state.ready || !state.ledger) return notify("Load a game first.");
+    setDraw({ phase: "wipe", back: false, boxOn: true, box: null, past: null, hover: null, sel: null, zoneId: null, verts: [], proposal: null, rings: null });
+    refreshDrawLayer();
   }
   function toggleCityBlock(loc, px) {
     const d = state.draw, grid = gridStreets(), { g, b } = streetHere(grid, loc, px), off = (d.closed || []).filter((c) => c.gen), oi = g < 0 ? lineAt(off.map((c) => c.pts), loc, px) : -1, o = oi >= 0 && (!b || offLine(loc, off[oi].pts) <= offLine(loc, b.pts)) ? oi : -1;
@@ -6271,6 +6498,7 @@
   }
   function undoPoint() {
     const d = state.draw;
+    if (d.phase === "wipe") return undoWipe();
     if (d.phase === "reshape") {
       const past = d.past || [];
       return past.length && !d.grab ? setShape(past[past.length - 1], past.slice(0, -1)) : undefined;
@@ -6728,6 +6956,19 @@
       if (cur.length >= 2) features.push({ type: "Feature", geometry: { type: "LineString", coordinates: cur }, properties: { kind: "street" } });
       d.verts.forEach((v) => features.push({ type: "Feature", geometry: { type: "Point", coordinates: v }, properties: { kind: "vertex" } }));
     }
+    if (d.phase === "wipe" && state.ledger) {
+      const put = (ring, kind) => features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(ring)] }, properties: { kind } });
+      if (d.back) {
+        const gone = wipedSet();
+        for (const l of lotsNow()) if (l.gone) put(l.ring, "bgone");
+        if (gone.size) for (const b of cityBuildings()) if (gone.has(String(b.id))) for (const r of b.rings) put(r, "bgone");
+      }
+      if (d.box && d.box.ring) {
+        put(d.box.ring, "pick");
+        for (const l of d.box.hits.lots) put(l.ring, d.back ? "bpick" : "pickSel");
+        for (const b of d.box.hits.city) for (const r of b.rings) put(r, d.back ? "bpick" : "pickSel");
+      }
+    }
     if (d.phase === "pickBuilding" && state.ledger) {
       const selK = d.sel ? d.sel.zoneId + "/" + d.sel.key : null, t = nowT();
       const put = (ring, kind) => features.push({ type: "Feature", geometry: { type: "Polygon", coordinates: [closeRing(ring)] }, properties: { kind } });
@@ -7099,8 +7340,16 @@
       gl.bindVertexArray(null);
       flat.ok = true;
     },
-    onRemove(map, gl) { safe(() => { gl.deleteProgram(flat.p); gl.deleteBuffer(flat.buf); gl.deleteVertexArray(flat.vao); }, null); flat.gl = null; flat.ok = null; },
+    // Called at the start of every frame. The game's lines are drawn before this layer's turn, so hookLines calls paint
+    // between its roads and its tracks; render below only does what is left.
+    prerender(gl, args) { flat.frame = { gl, args, roads: false, done: false }; },
+    onRemove(map, gl) { flat.frame = null; safe(() => { gl.deleteProgram(flat.p); gl.deleteBuffer(flat.buf); gl.deleteVertexArray(flat.vao); }, null); flat.gl = null; flat.ok = null; },
     render(gl, args) {
+      const f = flat.frame;
+      flat.frame = null;
+      if (!f || !f.done) this.paint(gl, args);
+    },
+    paint(gl, args) {
       try {
         if (flat.gl !== gl || !gl.isProgram(flat.p)) this.setup(gl); // the graphics context was lost
         const key = flat.stamp + "|" + landColor() + "|" + roadColorNow() + "|" + !!state.settings.showOverlay;
@@ -7150,6 +7399,26 @@
     if (!map || safe(() => map.getTerrain && map.getTerrain(), null)) return false;
     return !safe(deckLayers, []).some((l) => l.id === "bore-segments-endpoints" && l.props.visible); // shown only with that panel
   }
+  // The deck.gl layers share this graphics context: put back whatever they had set
+  function paintNow({ gl, args }) {
+    const on = [gl.BLEND, gl.CULL_FACE, gl.DEPTH_TEST, gl.POLYGON_OFFSET_FILL].map((k) => [k, gl.isEnabled(k)]), get = (k) => gl.getParameter(k);
+    const was = [gl.CURRENT_PROGRAM, gl.VERTEX_ARRAY_BINDING, gl.ARRAY_BUFFER_BINDING, gl.DEPTH_FUNC, gl.DEPTH_WRITEMASK, gl.POLYGON_OFFSET_FACTOR, gl.POLYGON_OFFSET_UNITS].map(get);
+    roads3dLayer.paint(gl, args);
+    gl.useProgram(was[0]);
+    gl.bindVertexArray(was[1]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, was[2]);
+    gl.depthFunc(was[3]);
+    gl.depthMask(was[4]);
+    gl.polygonOffset(was[5], was[6]);
+    for (const [k, v] of on) v ? gl.enable(k) : gl.disable(k);
+  }
+  // Before the first thing the game draws over its roads: tracks, previews of tracks, trains
+  function paintUnder(top) {
+    const f = flat.frame;
+    if (!f || f.done || flat.ok !== true || !top.props || top.props.beforeId !== "neighborhood-labels") return;
+    if (/^road-lines/.test(top.id)) f.roads = true;
+    else if (f.roads) (f.done = true), paintNow(f);
+  }
   function hookLines() {
     const some = safe(deckLayers, [])[0];
     let proto = some && Object.getPrototypeOf(some);
@@ -7161,6 +7430,7 @@
       try {
         let top = this;
         while (top.parent) top = top.parent;
+        paintUnder(top);
         const at = LINE_LAYERS.findIndex((re) => re.test(top.id));
         if (at >= 0 && o && linesBehind()) {
           const pr = o.parameters || {};
@@ -7307,7 +7577,7 @@
     }, null);
   }
   const covered = new Map(); // zone id -> Map(building id -> index of the first lot over it)
-  let hiddenKey = "", ourFilter = null, scanTimer = null;
+  let hiddenKey = "", hiddenIds = null, ourFilter = null, scanTimer = null;
   function scheduleScan(ms) {
     clearTimeout(scanTimer);
     scanTimer = setTimeout(scanGameBuildings, ms == null ? 800 : ms);
@@ -7354,7 +7624,7 @@
     const L = state.ledger;
     if (!map || !L || typeof map.querySourceFeatures !== "function") return;
     const zones = liveZones(L).filter((z) => z.towers && z.towers.length);
-    if (!zones.length) return;
+    if (!zones.length) return applyHiddenBuildings();
     const feats = safe(() => map.querySourceFeatures("general-tiles", { sourceLayer: "buildings" }), []) || [];
     if (!feats.length) return;
     const CELL = 0.0005;
@@ -7416,7 +7686,10 @@
         for (const [id, i] of cov) if (i < 0 || p > (i / n) * 0.85) ids.push(id); // under a kept old building, or the lot over it has started
       }
     for (const [zid] of covered) if (!L || !L.zones[zid] || L.zones[zid].mergedInto) covered.delete(zid);
-    const key = ids.length + ":" + ids.slice(0, 50).join(",") + ":" + ids.slice(-50).join(",");
+    hiddenIds = ids.slice(); // under the mod's buildings
+    wipedSet();
+    for (const x of cityList("wiped")) ids.push(x.id);
+    const key = wipeVer + ":" + ids.length + ":" + ids.slice(0, 50).join(",") + ":" + ids.slice(-50).join(",");
     const current = safe(() => map.getFilter(GAME_BUILDINGS), null) || null;
     const prev = ourFilter && JSON.stringify(ourFilter);
     // keep whatever the game has set (demolished buildings), minus our previous part
@@ -7670,6 +7943,16 @@
   function setBuildingEdit(zoneId, key, patch) {
     const z = state.ledger && state.ledger.zones[zoneId];
     if (!z) return;
+    editLot(z, key, patch);
+    wipeDone();
+  }
+  // what stands on the ground changed: which of the game's buildings, and which old ones, it replaces
+  function footprintsChanged(z) {
+    if (z.towers) legacyHitCache.delete(z.towers);
+    covered.delete(z.id);
+    scheduleScan(300);
+  }
+  function editLot(z, key, patch) {
     const fp = findLot(z, key);
     if (fp && waveWaiting(z, fp, nowT())) leaveWave(fp); // the player's own now: the round leaves it alone
     const e = Object.assign({}, (z.edits || {})[key], patch);
@@ -7678,8 +7961,6 @@
     if (!e.h || (fp && Math.abs(e.h - fp.height) < 0.5)) delete e.h;
     if (patch.wd) {
       delete e.ws;
-      const f = fp && ringFrame(fp.ring);
-      if (f && Math.abs(f.lu * 2 - e.wd[0]) < 0.05 && Math.abs(f.lv * 2 - e.wd[1]) < 0.05) delete e.wd; // its own size
     } else if ("ws" in patch) delete e.wd;
     if (!e.wd) delete e.wd;
     if (!e.ws || Math.abs(e.ws - 1) < 0.001) delete e.ws;
@@ -7689,16 +7970,7 @@
     if (e.form || e.ws || e.wd || e.h || e.mv || e.gone) z.edits[key] = e;
     else delete z.edits[key];
     if (!Object.keys(z.edits).length) delete z.edits;
-    if ("ws" in patch || "wd" in patch || "mv" in patch || "gone" in patch) {
-      // what it stands on changed: which of the game's buildings, and which old ones, it replaces
-      if (z.towers) legacyHitCache.delete(z.towers);
-      covered.delete(z.id);
-      scheduleScan(300);
-    }
-    saveLedgerSoon();
-    emit();
-    refreshMap(true);
-    refreshDrawLayer();
+    if ("ws" in patch || "wd" in patch || "mv" in patch || "gone" in patch) footprintsChanged(z);
   }
   // Puts a building's middle at loc. It stays in its zone (its people do), out of protected areas and
   // under the airport limits. Returns why it can't go there, or null once it is moved.
@@ -7832,12 +8104,12 @@
   function BuildingEditor(props) {
     const { z, fp } = props, key = editKey(fp), ed = lotEdit(z, fp) || {};
     const H = lotH(z, fp);
-    const cur = towerMassing(fp.ring, H, 0, fp.lm, lotOv(z, fp)).form;
+    const drawn = towerMassing(fp.ring, H, 0, fp.lm, lotOv(z, fp)), cur = drawn.form;
     const options = towerMassing(fp.ring, H, 0, fp.lm, { form: "*" }).options || [];
     // a tower stays a tower and a mid- or low-rise stays one; neither goes past the zone's limits
     const tall = fp.height >= 45, at = lotCenter(lotRing(z, fp));
     const hMin = tall ? 45 : 6, hMax = tall ? Math.max(45, Math.floor(Math.min(MAX_BUILDING_M, z.maxHeight || Infinity, z.heightCap || Infinity, airAt(at)))) : 44;
-    const fr = ringFrame(lotRing(z, fp)), own = ringFrame(fp.ring), wNow = Math.round(fr.lu * 2), dNow = Math.round(fr.lv * 2);
+    const own = ringFrame(fp.ring), now = ed.wd || drawnSize(lotRing(z, fp), drawn), wNow = Math.round(now[0]), dNow = Math.round(now[1]);
     const step = (dir) => {
       if (!options.length) return;
       const i = options.indexOf(cur), n = options.length;
@@ -7845,7 +8117,7 @@
     };
     const pickAnother = () => (setDraw({ sel: null, moving: false, ghost: null }), refreshDrawLayer());
     // one side changes, the other stays exactly as it is
-    const size = (w, d) => setBuildingEdit(z.id, key, { wd: [w == null ? fr.lu * 2 : w, d == null ? fr.lv * 2 : d].map((x) => Math.round(x * 100) / 100) });
+    const size = (w, d) => setBuildingEdit(z.id, key, { wd: [w == null ? now[0] : w, d == null ? now[1] : d].map((x) => Math.round(x * 100) / 100) });
     if (ed.gone)
       return h(
         "div",
@@ -7975,6 +8247,7 @@
         airShown() ? h(AirLegend) : null,
         state.ledger && liveZones(state.ledger).length ? h(Opt, { disabled: !state.ready, onClick: startPickShape }, "Edit a Zone's Outline") : null,
         state.ledger && liveZones(state.ledger).length ? h(Opt, { disabled: !state.ready, onClick: startPickBuilding }, "Edit a Building") : null,
+        h(Opt, { disabled: !state.ready, onClick: startWipe }, "Wipe Buildings"),
         state.ledger && (liveZones(state.ledger).length || (state.ledger.protected || []).length) ? h(Opt, { disabled: !state.ready, onClick: startPickDelete }, "Delete a Zone or Protected Area") : null
       );
     if (d.phase === "pickShape") return h("div", { className: "flex flex-col gap-2" }, Small("Click the zone you want to expand or reshape."), h(Opt, { onClick: cancelDrawing }, "Cancel"));
@@ -7994,6 +8267,23 @@
         airShown() ? h(AirLegend) : null,
         h(Opt, { active: true, disabled: !ok, onClick: saveShape }, "Save Outline" + (ok && i.cost > 0 ? " (" + money(i.cost) + ")" : "")),
         h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: !(d.past || []).length, onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Cancel"))
+      );
+    }
+    if (d.phase === "wipe") {
+      const n = cityList("wiped").length, tool = (back) => () => (setDraw({ back, box: null }), refreshDrawLayer());
+      return h(
+        "div",
+        { className: "flex flex-col gap-2" },
+        h("p", { className: "text-sm" }, "Wipe Buildings"),
+        Steps([
+          d.boxOn ? "Drag a box on the map. " + (d.back ? "Every removed building in it comes back." : "Every building in it goes, the city's and the mod's.") : "Drag to move the map.",
+          d.back ? "Or click one grey outline." : "Or click one building.",
+          "Scroll to zoom. To move the map, turn the box off.",
+        ]),
+        Small((n ? fmt(n) + " city building" + (n === 1 ? "" : "s") + " removed. " : "") + "Tracks can be built where buildings were removed, with nothing to demolish. The people who live and work there stay."),
+        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { active: !d.back, onClick: tool(false) }, "Wipe"), h(Opt, { active: !!d.back, onClick: tool(true) }, "Bring Back")),
+        h(OnOff, { label: "Drag a box", value: !!d.boxOn, onChange: (v) => setDraw({ boxOn: v, box: null }) }),
+        h("div", { className: "grid grid-cols-2 gap-2" }, h(Opt, { disabled: !(d.past || []).length, onClick: undoPoint }, "Undo"), h(Opt, { onClick: cancelDrawing }, "Done"))
       );
     }
     if (d.phase === "pickBuilding") {
@@ -8183,7 +8473,7 @@
         "div",
         { key: "head", className: "flex flex-col cursor-pointer", title: open ? "Hide details" : "Show details and fly to the zone", onClick: toggle },
         h("span", { className: "text-sm font-medium truncate" }, (open ? "\u25BE " : "\u25B8 ") + z.name),
-        h("span", { className: "text-xs text-muted-foreground" }, (z.model === "build" ? "Funded · " : "Rezoned · ") + (DENSITIES[z.density] || DENSITIES.high).label + " · " + (ZONE_TYPES[z.type] || ZONE_TYPES.mixed).label + " · " + (z.lines || 1) + (z.lines > 1 ? " lines" : " line"))
+        h("span", { className: "text-xs text-muted-foreground" }, (z.model === "build" ? "Funded · " : "Rezoned · ") + (DENSITIES[z.density] || DENSITIES.high).label + " · " + (ZONE_TYPES[z.type] || ZONE_TYPES.mixed).label + " · " + linesNow(z) + (linesNow(z) > 1 ? " lines" : " line"))
       ),
       h(React.Fragment, { key: "stage" }, Small(stage.text + (built > 0 ? " · " + Math.round((100 * occ) / built) + "% occupied" : "") + (day.r + day.j > 0 ? " · +" + fmt(day.r + day.j) + " people last day" : "") + (round && done ? " · new transit" : ""))),
       UI.Progress ? h(UI.Progress, { key: "bar", value: Math.round((100 * built) / z.capacity), className: "h-1" }) : null,
@@ -8218,7 +8508,7 @@
             onYes: () => startRound(z.id),
           })
         : round
-          ? Small("This zone has " + round.what + ". Once it is finished you can start a new round of building.")
+          ? Small("This zone has " + round.what + " since it was planned. That already speeds up growth here. Once the zone is finished, a new round of building adds more room.")
           : null,
       canFund
         ? h(Ask, {
@@ -8599,6 +8889,7 @@
         map.on("render", watchBeds);
         map.on("dblclick", guard("dblclick", onMapDblClick));
         map.on("mousemove", guard("mousemove", onMapMove));
+        map.on("mousemove", guard("construction", hookWorldSoon));
         map.on("mousedown", guard("mousedown", startBox));
         map.on("mousedown", guard("mousedown", startGrab));
         map.on("contextmenu", guard("contextmenu", onMapContextMenu));
@@ -8620,7 +8911,7 @@
   window.addEventListener("beforeunload", guard("quit", () => saveTimer && saveLedger()));
   window.addEventListener("keydown", guard("keys", (e) => {
     if (e.key === "Escape" && state.draw.phase !== "idle") cancelDrawing();
-    else if ((state.draw.phase === "shape" || state.draw.phase === "reshape" || state.draw.phase === "streets" || state.draw.phase === "protect") && !/input|textarea|select/i.test((e.target && e.target.tagName) || "") && (e.key === "Backspace" || e.key === "Delete" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z"))) {
+    else if ((state.draw.phase === "shape" || state.draw.phase === "reshape" || state.draw.phase === "wipe" || state.draw.phase === "streets" || state.draw.phase === "protect") && !/input|textarea|select/i.test((e.target && e.target.tagName) || "") && (e.key === "Backspace" || e.key === "Delete" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z"))) {
       e.preventDefault();
       e.stopPropagation();
       undoPoint();
@@ -8649,7 +8940,7 @@
   }));
 
   // internals for the automated tests (only when the test harness asks for them)
-  if (DEV || window.__TOD_TEST__) window.__TOD = { hookLines, linesBehind, flat, syncRoads3d, SOURCE_DATA, relimitTowers, lotOv, ringFrame, constructionMassing, reshapeInfo, reshapeZone, startReshape, handleAt, standingBuildings, zoneFootprints, lotStages, trackBeds, offTracks, meetRoads, streetsData, keepAboveRoads, goneNames, hideNames, litColor, blocksNear, startBox, moveBox, endBox, readGround, ground, gridOf, cityBlockAt, closedData, roadsInPolygon, roundInfo, startRound, lotStages, tellRounds, runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves, pickAt, deleteProtected, lineAt, crownZone, densityAllowed, hubOf, zoneShare, costPerPerson, autoStreetsOn, renameZone, buildingColors, roadColorNow, applyColors, buildingAt, setBuildingEdit, startPickBuilding, selectedBuilding, lotEdit, lotRing, editKey, buildingsData, scaleRing, remapEdits, lotH, moveBuilding, lotGone, lotCenter, editableLots, rentLog, rentSince, rentForRange, lastDay, zoneRentDay, rentRate, joinOutlines, pointInPolygon, waterOver, isWater, lotInWater, checkWater, mergeSkip, outlinesOf, zonesData, operatingStations, fillZone, zoneFootprints, indexRoads, openLists, fillZones, reflowZone, stampEdits, pinnedLots };
+  if (DEV || window.__TOD_TEST__) window.__TOD = { hookWorld, hookRoads, hookBuildings, startWipe, wipe, wipeHits, undoWipe, wipedSet, hookLines, linesBehind, flat, syncRoads3d, SOURCE_DATA, relimitTowers, lotOv, ringFrame, constructionMassing, reshapeInfo, reshapeZone, startReshape, handleAt, standingBuildings, zoneFootprints, lotStages, trackBeds, offTracks, meetRoads, streetsData, keepAboveRoads, goneNames, hideNames, litColor, blocksNear, startBox, moveBox, endBox, readGround, ground, gridOf, cityBlockAt, closedData, roadsInPolygon, roundInfo, startRound, lotStages, tellRounds, runways, parseRunways, airAt, airFactor, airRaster, airportGroups, refreshAir, loadRunways, skipZone: advanceZone, state, zoneUserStreets, zoneProtected, cityChanged, startProtect, finishArea, saveProtected, protectedFrac, clipLines, inProtected, fillZoneGaps, zonePointWeights, zoneTargetPoint, standingBuildings, standingLegacy, buildingsData, newLotFrac, setSetting, zoneBuiltNow, undoPoint, accelerateZone, accelInfo, runCycle, mergeZones, mergeInfo, analyzeArea, createZone, zoneProposal, fundZone, stopZone, startDrawing, cancelDrawing, startStreets, finishStreet, saveStreets, onMapClick, planStreets, loadRoads, roads, towerMassing, scanGameBuildings, setZoneMaxHeight, applied, heightFactor, keepAboveShadows, deleteZone, startPickDelete, zoneAt, onMapMove, drawData, adoptApplied, repairMoves, pickAt, deleteProtected, lineAt, crownZone, densityAllowed, hubOf, zoneShare, costPerPerson, autoStreetsOn, renameZone, buildingColors, roadColorNow, applyColors, buildingAt, setBuildingEdit, startPickBuilding, selectedBuilding, lotEdit, lotRing, editKey, buildingsData, scaleRing, remapEdits, lotH, moveBuilding, lotGone, lotCenter, editableLots, rentLog, rentSince, rentForRange, lastDay, zoneRentDay, rentRate, joinOutlines, pointInPolygon, waterOver, isWater, lotInWater, checkWater, mergeSkip, outlinesOf, zonesData, operatingStations, fillZone, zoneFootprints, indexRoads, openLists, fillZones, reflowZone, stampEdits, pinnedLots };
   // @dev-start
   Object.assign(window.__TOD, { completeZone, wipeTod });
   // @dev-end
